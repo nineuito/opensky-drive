@@ -1,11 +1,13 @@
 //! The session's logic, with no I/O: what to do about each input from the app, each piece of
 //! speech, each event of the model's reply and the voice that says it.
 
+use super::NameNotes;
 use super::conversation::{CallReport, Conversation, Request};
 use super::phrases;
 use super::service::Failure;
 use crate::instructions::TOOL_NAME;
 use crate::line_stream::LineStream;
+use crate::manner::{Manner, SharedManner};
 use crate::protocol::{SessionSettings, Usage, UsageDetails};
 use crate::reply_mode::{ReplyMode, SharedReplyMode};
 use crate::task_desk;
@@ -15,7 +17,7 @@ use anthropic::types::beta::messages::{
     BetaContentBlock, BetaContentBlockDelta, BetaContentBlockStartEventContentBlock, BetaMessage,
     BetaMessageStreamEvent, BetaStopReason, BetaUsage,
 };
-use osd_speech::language::Language;
+use osd_speech::language::{Impression, Language};
 use osd_speech::listener::Heard;
 use osd_speech::pieces::PieceStream;
 use std::collections::{HashMap, HashSet};
@@ -49,7 +51,12 @@ pub enum Action {
     /// Stop reading the reply.
     HangUp,
     /// Say this after what is being said.
-    Say(String),
+    Say {
+        /// One piece of the reply.
+        piece: String,
+        /// The language it is written in.
+        language: Language,
+    },
     /// Nothing more of this reply is to be said.
     FinishSaying,
     /// Drop everything not said yet.
@@ -86,6 +93,8 @@ struct Reply {
     wordless: String,
     has_words: bool,
     pieces: PieceStream,
+    /// The language a piece is read in when its words do not tell.
+    language: Language,
     /// The voice was given something to say.
     has_said: bool,
     /// The app was given something to do.
@@ -114,6 +123,14 @@ pub struct Session {
     settings: SessionSettings,
     /// Whether replies are spoken or written; read when each begins.
     reply_mode: SharedReplyMode,
+    /// The language and the voice of the replies.
+    manner: SharedManner,
+    /// The manner the model knows of.
+    told: Option<Manner>,
+    /// Which language the person speaks.
+    impression: Impression,
+    /// Explains the names in what they say.
+    names: NameNotes,
     conversation: Conversation,
     /// A request was sent and its reply has not begun.
     is_asked: bool,
@@ -135,8 +152,6 @@ pub struct Session {
     is_sound_unanswered: bool,
     /// How many pieces of speech were heard.
     heard: u64,
-    /// The language the person spoke last.
-    language: Language,
     /// How many requests in a row failed.
     failures: u32,
     /// The size of the conversation at the last reply, in tokens.
@@ -145,11 +160,22 @@ pub struct Session {
 
 impl Session {
     /// Starts a conversation whose replies are spoken or written as `reply_mode` says when
-    /// each begins. Text-only settings always give text.
-    pub fn new(settings: SessionSettings, reply_mode: SharedReplyMode) -> Self {
+    /// each begins, in the language and the voice of `manner`. Text-only settings always give
+    /// text. The model is told what `names` finds in the person's words.
+    pub fn new(
+        settings: SessionSettings,
+        reply_mode: SharedReplyMode,
+        manner: SharedManner,
+        names: NameNotes,
+    ) -> Self {
+        let impression = Impression::of(manner.get().spoken);
         Self {
             settings,
             reply_mode,
+            manner,
+            told: None,
+            impression,
+            names,
             conversation: Conversation::default(),
             is_asked: false,
             ahead: None,
@@ -162,7 +188,6 @@ impl Session {
             is_reply_owed: false,
             is_sound_unanswered: false,
             heard: 0,
-            language: Language::default(),
             failures: 0,
             size: 0,
         }
@@ -204,8 +229,9 @@ impl Session {
                 vec![Action::Tell(EngineEvent::SpeechStarted)]
             }
             Heard::Paused { words } => {
+                let told = Action::Tell(EngineEvent::Hearing(words.clone()));
                 self.pause = Some(words);
-                self.ask_ahead()
+                std::iter::once(told).chain(self.ask_ahead()).collect()
             }
             Heard::Resumed => {
                 self.pause = None;
@@ -220,11 +246,8 @@ impl Session {
                     Some(ahead) if ahead.words == words => ahead.is_final = true,
                     _ => {
                         actions = self.take_back();
-                        self.conversation.hear(item_id.clone(), words.clone());
+                        self.take_in(item_id.clone(), words.clone());
                     }
-                }
-                if !words.is_empty() {
-                    self.language = Language::of(&words, self.language);
                 }
                 actions.push(Action::Tell(EngineEvent::SpeechStopped { item_id: item_id.clone() }));
                 actions.push(Action::Tell(EngineEvent::UserText { item_id, text: words }));
@@ -249,9 +272,48 @@ impl Session {
             && self.conversation.has_new_picture();
         let Some(words) = self.pause.take_if(|_| is_free) else { return Vec::new() };
         let item_id = self.next_item_id();
-        self.conversation.hear(item_id.clone(), words.clone());
+        self.take_in(item_id.clone(), words.clone());
         self.ahead = Some(Ahead { item_id, words, is_final: false, events: Vec::new() });
         self.ask()
+    }
+
+    /// Takes in what the person said.
+    fn take_in(&mut self, item_id: String, words: String) {
+        self.take_in_language(&words);
+        let note = self.names.about(&words);
+        self.conversation.hear(item_id.clone(), words);
+        if let Some(note) = note {
+            self.conversation.note_about(item_id, note);
+        }
+    }
+
+    /// Takes in what the person wrote.
+    fn take_in_written(&mut self, text: String) {
+        self.take_in_language(&text);
+        let note = self.names.about(&text);
+        self.conversation.read(text);
+        if let Some(note) = note {
+            self.conversation.note(note);
+        }
+    }
+
+    /// Works out which language the person speaks from `words`, before those go to the model, and
+    /// has it know how to answer if that is new to it.
+    fn take_in_language(&mut self, words: &str) {
+        if words.is_empty() {
+            return;
+        }
+        self.manner.hear(self.impression.take_in(words));
+        let manner = self.manner.get();
+        if let Some(note) = manner.note(self.told.as_ref()) {
+            self.conversation.note(note);
+            self.told = Some(manner);
+        }
+    }
+
+    /// The language to answer in.
+    fn language(&self) -> Language {
+        self.manner.get().language()
     }
 
     /// Takes back what was asked ahead. The words stay only if they are final.
@@ -280,13 +342,13 @@ impl Session {
             EngineInput::OtherDisplay(picture) => self.conversation.see_other(picture),
             EngineInput::Now(text) => self.conversation.know(text),
             EngineInput::Context(text) => self.conversation.note(text),
-            EngineInput::Words(text) => self.conversation.read(text),
+            EngineInput::Words(text) => self.take_in_written(text),
             EngineInput::CallResult { call_id, report, picture, zoom, should_reply } => {
                 return self.result(CallReport { call_id, report, picture, zoom }, should_reply);
             }
             EngineInput::Text(text) => {
                 let mut actions = self.take_back();
-                self.conversation.read(text);
+                self.take_in_written(text);
                 actions.extend(self.request_reply());
                 return actions;
             }
@@ -305,6 +367,14 @@ impl Session {
             EngineInput::Remind(text) => {
                 self.conversation.note(text);
                 return self.request_reply();
+            }
+            EngineInput::Say(text) => {
+                self.is_sound_unanswered = false;
+                let mut actions = self.cancel();
+                actions.push(Action::Tell(EngineEvent::ResponseStarted { is_cancelled: false }));
+                actions.extend(self.tell_person(&text));
+                actions.extend(self.end_reply("completed", self.is_spoken()));
+                return actions;
             }
             EngineInput::Discard(item_id) => {
                 self.is_sound_unanswered = false;
@@ -326,7 +396,11 @@ impl Session {
                 actions.push(Action::ForgetSound);
                 return actions;
             }
-            EngineInput::Cancel => return self.cancel(),
+            // What was asked ahead answers those very words, and nothing else was going on then.
+            EngineInput::Yield if self.ahead.as_ref().is_some_and(|ahead| ahead.is_final) => {
+                self.is_reply_owed = false;
+            }
+            EngineInput::Cancel | EngineInput::Yield => return self.cancel(),
         }
         Vec::new()
     }
@@ -340,7 +414,8 @@ impl Session {
         let mut actions = Vec::new();
         if matches!(event, BetaMessageStreamEvent::MessageStart(_)) {
             self.is_asked = false;
-            self.writing = Some(Reply { is_spoken: self.is_spoken(), ..Reply::default() });
+            self.writing =
+                Some(Reply { is_spoken: self.is_spoken(), language: self.language(), ..Reply::default() });
             if !self.is_unwanted {
                 actions.push(Action::Tell(EngineEvent::ResponseStarted { is_cancelled: false }));
             }
@@ -390,7 +465,7 @@ impl Session {
             if !has_begun {
                 actions.push(Action::Tell(EngineEvent::ResponseStarted { is_cancelled: false }));
             }
-            actions.extend(self.tell_person(phrases::failed(failure, self.language)));
+            actions.extend(self.tell_person(phrases::failed(failure, self.language())));
             actions.extend(self.end_reply("failed", has_said || self.is_spoken()));
         } else if has_begun {
             self.conversation.note_on_answer(BROKEN_OFF.to_owned());
@@ -564,7 +639,7 @@ impl Session {
         }
         let mut has_said = reply.has_said;
         if is_refused {
-            actions.extend(self.tell_person(phrases::declined(self.language)));
+            actions.extend(self.tell_person(phrases::declined(self.language())));
             has_said |= reply.is_spoken;
         }
         actions.extend(self.end_reply(status, has_said));
@@ -606,7 +681,7 @@ impl Session {
     fn tell_person(&self, text: &str) -> Vec<Action> {
         let mut actions = vec![Action::Tell(EngineEvent::AssistantText(text.to_owned()))];
         if self.is_spoken() {
-            actions.push(Action::Say(text.to_owned()));
+            actions.push(Action::Say { piece: text.to_owned(), language: self.language() });
         }
         actions
     }
@@ -698,7 +773,12 @@ impl Reply {
 
     fn say(&mut self, piece: String) -> Action {
         self.has_said = true;
-        Action::Say(piece)
+        let language = Language::of(&piece, self.language);
+        // An English name or quote does not change what the rest is read as.
+        if language != Language::English {
+            self.language = language;
+        }
+        Action::Say { piece, language }
     }
 
     /// The words written so far.
@@ -795,12 +875,14 @@ pub fn usage(usage: &BetaUsage) -> Usage {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, CALL_CUT_OFF, INTERRUPTED, LONGEST, Session};
+    use super::{Action, CALL_CUT_OFF, INTERRUPTED, LONGEST, NameNotes, Session};
     use crate::local::Failure;
+    use crate::manner::SharedManner;
     use crate::protocol::SessionSettings;
     use crate::reply_mode::{ReplyMode, SharedReplyMode};
     use crate::{DisplayPicture, EngineEvent, EngineInput};
     use anthropic::types::beta::messages::BetaMessageStreamEvent;
+    use osd_speech::language::Language;
     use osd_speech::listener::Heard;
     use serde_json::{Value, json};
 
@@ -872,7 +954,14 @@ mod tests {
         events.iter().flat_map(|event| session.written(event)).collect()
     }
 
+    /// A session whose model knows already that it is to speak Ukrainian.
     fn session() -> Session {
+        let mut session = untold_session();
+        session.told = Some(session.manner.get());
+        session
+    }
+
+    fn untold_session() -> Session {
         let settings = SessionSettings {
             instructions: "x".to_owned(),
             voice: "F1".to_owned(),
@@ -883,7 +972,9 @@ mod tests {
                 parameters: json!({ "type": "object" }),
             }],
         };
-        Session::new(settings, SharedReplyMode::default())
+        let names =
+            NameNotes::new(|said| said.contains("аврору").then(|| "\"аврору\" may be ~/aurora".to_owned()));
+        Session::new(settings, SharedReplyMode::default(), SharedManner::default(), names)
     }
 
     /// The session after the person said `words` and the app asked for the reply.
@@ -913,7 +1004,7 @@ mod tests {
         actions
             .iter()
             .filter_map(|action| match action {
-                Action::Say(piece) => Some(piece.as_str()),
+                Action::Say { piece, .. } => Some(piece.as_str()),
                 _ => None,
             })
             .collect()
@@ -968,8 +1059,88 @@ mod tests {
     }
 
     #[test]
-    fn a_sound_without_words_costs_no_request() {
+    fn the_model_is_told_which_language_to_answer_in_when_that_is_new_to_it() {
+        let mut session = untold_session();
+        let mut told_with = |words: &str| {
+            session.heard(Heard::Ended { words: words.to_owned() });
+            let (messages, _) = request(&session.input(EngineInput::Reply));
+            read(&mut session, &reply("msg_1", &[Part::Text("Готово.")], "end_turn"));
+            session.said();
+            let content = messages[0]["content"].as_array().cloned().unwrap_or_default();
+            assert_eq!(content.last().map(|last| last["text"].clone()), Some(json!(words)));
+            (content.len() == 2).then(|| content[0]["text"].as_str().unwrap_or_default().to_owned())
+        };
+        assert!(
+            told_with("Открой почту")
+                .is_some_and(|note| note.contains("answer in Russian") && note.contains("a woman's"))
+        );
+        assert_eq!(told_with("Окей"), None);
+        assert_eq!(
+            told_with("А тепер закрий її").as_deref(),
+            Some("<app_note>They speak Ukrainian: answer in Ukrainian.</app_note>")
+        );
+    }
+
+    #[test]
+    fn a_name_in_what_was_said_is_explained_and_the_explanation_goes_with_the_words() {
+        let heard = |words: &str| Heard::Ended { words: words.to_owned() };
         let mut session = session();
+        session.heard(heard("Відкрий аврору"));
+        let (messages, _) = request(&session.input(EngineInput::Reply));
+        let sent = messages.to_string();
+        assert!(sent.contains("Відкрий аврору") && sent.contains("may be ~/aurora"), "{sent}");
+
+        let mut session = super::tests::session();
+        session.heard(heard("Відкрий аврору"));
+        session.input(EngineInput::Discard("speech_1".to_owned()));
+        let (messages, _) = request(&session.input(EngineInput::Text("Котра година?".to_owned())));
+        assert!(!messages.to_string().contains("aurora"), "it was not meant for the assistant");
+    }
+
+    #[test]
+    fn the_words_are_told_at_a_pause_before_it_is_known_that_the_person_is_done() {
+        let mut session = session();
+        session.heard(Heard::Started);
+        let paused = session.heard(Heard::Paused { words: "Відкрий".to_owned() });
+        assert_eq!(told(&paused), vec![EngineEvent::Hearing("Відкрий".to_owned())]);
+    }
+
+    #[test]
+    fn what_the_app_has_to_say_is_said_in_place_of_the_reply_without_asking_the_model() {
+        let mut session = asked("Розкажи");
+        read(&mut session, &[begin("msg_1")]);
+        let actions = session.input(EngineInput::Say("До зв'язку.".to_owned()));
+        assert_eq!(asks(&actions), 0);
+        assert_eq!(said(&actions), vec!["До зв'язку."]);
+        assert_eq!(
+            told(&actions),
+            vec![
+                done("cancelled", false),
+                EngineEvent::ResponseStarted { is_cancelled: false },
+                EngineEvent::AssistantText("До зв'язку.".to_owned()),
+            ]
+        );
+        assert_eq!(told(&session.said()), vec![done("completed", false)]);
+    }
+
+    #[test]
+    fn a_reply_is_read_aloud_in_the_language_it_is_written_in() {
+        let mut session = asked("Как сказать привет по-английски?");
+        let actions =
+            read(&mut session, &reply("msg_1", &[Part::Text("Готово. Hello, my friend. Окей.")], "end_turn"));
+        let languages: Vec<Language> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Say { language, .. } => Some(*language),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(languages, [Language::Russian, Language::English, Language::Russian]);
+    }
+
+    #[test]
+    fn a_sound_without_words_costs_no_request() {
+        let mut session = untold_session();
         session.heard(Heard::Started);
         session.heard(Heard::Ended { words: String::new() });
         let actions = session.input(EngineInput::Reply);
@@ -1202,6 +1373,36 @@ mod tests {
         session.heard(Heard::Ended { words: "Привіт".to_owned() });
         let (messages, _) = request(&session.input(EngineInput::Reply));
         assert!(!messages.to_string().contains("Мам"));
+    }
+
+    /// The session after the person said `words` while the last sound of a reply still played,
+    /// with the reply to them asked for at their pause and written.
+    fn spoken_over_with(words: &str) -> Session {
+        let mut session = asked("Розкажи");
+        read(&mut session, &reply("msg_1", &[Part::Text("Довга історія.")], "end_turn"));
+        session.said();
+        session.heard(Heard::Started);
+        session.input(EngineInput::Picture(vec![1].into()));
+        assert_eq!(asks(&session.heard(Heard::Paused { words: words.to_owned() })), 1);
+        read(&mut session, &reply("msg_2", &[Part::Text("Гаразд.")], "end_turn"));
+        assert_eq!(asks(&session.heard(Heard::Ended { words: words.to_owned() })), 0);
+        session
+    }
+
+    #[test]
+    fn a_reply_to_words_said_over_the_assistant_is_there_as_soon_as_they_are_over() {
+        let mut session = spoken_over_with("А коротше?");
+        assert!(session.input(EngineInput::Yield).is_empty(), "nothing else is going on");
+        let actions = session.input(EngineInput::Reply);
+        assert_eq!(asks(&actions), 0, "it was asked for at the pause");
+        assert_eq!(said(&actions), vec!["Гаразд."]);
+    }
+
+    #[test]
+    fn a_stop_drops_a_reply_that_was_asked_for_at_a_pause() {
+        let mut session = spoken_over_with("А коротше?");
+        assert!(session.input(EngineInput::Cancel).iter().any(|action| matches!(action, Action::HangUp)));
+        assert_eq!(asks(&session.input(EngineInput::Reply)), 1);
     }
 
     #[test]

@@ -151,6 +151,10 @@ pub const PAUSED_WHILE_AIMING: &str = "a sound paused the assistant after the lo
 /// The failure recorded when a line that aims by description comes right after typed text.
 pub const AIMED_AFTER_TEXT: &str = "a line that describes something to find cannot come right after a `text` or `fill` line; if it was meant as a command, send it in a new call";
 
+/// The failure recorded when a line would act in a window of this app, where the assistant could
+/// change its own settings.
+pub const OWN_WINDOW: &str = "a window of OpenSkyDrive itself is there, such as its settings, and only the person uses it; bring the app you need to the front with `open`";
+
 /// How far, in picture pixels, the pointer may be from where the last command left it before
 /// the person is assumed to have taken the mouse.
 const DRIFT_TOLERANCE: f64 = 24.0;
@@ -341,11 +345,16 @@ impl WatchPace {
     }
 }
 
-/// The places an app named `name` may be opened from: the system's and the person's own
-/// Applications folders, nothing else. An app sitting in Downloads or on a mounted disk
-/// image is never started by name.
+/// The places an app named `name` may be opened from. An app sitting in Downloads or on a mounted
+/// disk image is never started by name.
 pub fn app_locations(name: &str, home: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
     let bundle = format!("{}.app", name.trim().trim_end_matches(".app"));
+    app_folders(home).into_iter().map(|folder| folder.join(&bundle)).collect()
+}
+
+/// The folders apps are opened from: the system's and the person's own Applications folders,
+/// nothing else.
+pub fn app_folders(home: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
     let mut folders: Vec<std::path::PathBuf> = [
         "/Applications",
         "/Applications/Utilities",
@@ -358,7 +367,7 @@ pub fn app_locations(name: &str, home: Option<&std::path::Path>) -> Vec<std::pat
     if let Some(home) = home.filter(|home| home.is_absolute()) {
         folders.push(home.join("Applications"));
     }
-    folders.into_iter().map(|folder| folder.join(&bundle)).collect()
+    folders
 }
 
 /// True when the app in front is the one that was asked for. Bundle identifiers are
@@ -395,14 +404,19 @@ pub fn is_page_in_front(browser: Option<&str>, before: Option<&str>, front: Opti
     let is_known_browser = |id: Option<&str>| KNOWN_BROWSERS.iter().any(|known| is_app_in_front(known, id));
     // Any browser counts only when the handler is not a browser itself (it is not known, or
     // it is a link router): otherwise another browser in front is not where the page went.
-    let is_browser = browser.is_some_and(|browser| is_app_in_front(browser, front))
-        || (!is_known_browser(browser) && is_known_browser(front));
+    is_file_in_front(browser, before, front) || (!is_known_browser(browser) && is_known_browser(front))
+}
+
+/// True when a file or folder just opened is in front: its usual app is frontmost, or another
+/// app than the one in front before has come forward. A browser that was in front already says
+/// nothing here, unlike for a web page.
+pub fn is_file_in_front(app: Option<&str>, before: Option<&str>, front: Option<&str>) -> bool {
     let has_changed = match (before, front) {
         (Some(before), Some(front)) => !before.eq_ignore_ascii_case(front),
         (None, Some(_)) => true,
         _ => false,
     };
-    is_browser || has_changed
+    app.is_some_and(|app| is_app_in_front(app, front)) || has_changed
 }
 
 /// True when the pointer is no longer where the previous command left it.
@@ -728,6 +742,18 @@ mod tests {
         ));
         assert!(!is_page_in_front(None, Some("com.apple.Notes"), Some("com.apple.Notes")));
         assert!(!is_page_in_front(safari, Some("com.apple.Notes"), None));
+    }
+
+    #[test]
+    fn a_folder_opened_over_a_browser_is_in_front_only_once_finder_is() {
+        let (finder, chrome) = (Some("com.apple.finder"), Some("com.google.Chrome"));
+        assert!(!is_file_in_front(finder, chrome, chrome));
+        assert!(!is_file_in_front(None, chrome, chrome));
+        assert!(!is_file_in_front(finder, chrome, None));
+        assert!(is_file_in_front(finder, chrome, finder));
+        assert!(is_file_in_front(finder, finder, finder));
+        // The usual app only starts another one that shows the file.
+        assert!(is_file_in_front(Some("com.jetbrains.toolbox"), chrome, Some("com.jetbrains.WebStorm")));
     }
 
     #[test]

@@ -4,30 +4,35 @@
 mod aside;
 mod conversation;
 pub mod instructions;
-mod phrases;
+pub mod phrases;
 mod service;
 mod session;
 
 pub use aside::{Asides, Question};
 pub(crate) use conversation::Request;
 pub use osd_speech::files::missing_bytes as missing_speech_bytes;
-pub use osd_speech::voice::STANDARD_STYLE as STANDARD_VOICE;
+pub use osd_speech::language::Language;
+pub use osd_speech::names;
+pub use osd_speech::voice::{STANDARD_STYLE as STANDARD_VOICE, STYLES as VOICES};
 pub use service::{Access, Failure, ServiceConfig};
 pub(crate) use service::{Event, Kept, Reading};
 pub(crate) use session::usage;
 
+use crate::manner::SharedManner;
 use crate::protocol::SessionSettings;
 use crate::realtime::SessionEnd;
 use crate::reply_mode::SharedReplyMode;
 use crate::{EngineError, EngineEvent, EngineInput, Preparation};
 use anthropic::types::beta::messages::BetaMessageStreamEvent;
 use osd_speech::listener::{Heard, Listener, Models};
-use osd_speech::speaker::{Speaker, Spoken, VoiceChoice};
+use osd_speech::speaker::{Line, Speaker, Spoken, VoiceChoice};
 use osd_speech::{SpeechError, files};
 use service::Service;
 use session::{Action, Session};
 use std::collections::VecDeque;
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::watch;
@@ -39,6 +44,37 @@ const LONG: u64 = 50_000;
 /// How long the person's words wait for the end of a reply they interrupted. Going on from it
 /// saves sending the whole conversation again.
 const PATIENCE: Duration = Duration::from_millis(400);
+
+/// What the model is told about the names in a phrase, if there are any.
+type NoteAbout = dyn Fn(&str) -> Option<String> + Send + Sync;
+
+/// Explains the names in what the person says, for the model: names in another language are written
+/// down by ear.
+#[derive(Clone)]
+pub struct NameNotes(Arc<NoteAbout>);
+
+impl NameNotes {
+    /// `note` gives what the model is told.
+    pub fn new(note: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(note))
+    }
+
+    fn about(&self, said: &str) -> Option<String> {
+        (self.0)(said)
+    }
+}
+
+impl Default for NameNotes {
+    fn default() -> Self {
+        Self::new(|_| None)
+    }
+}
+
+impl fmt::Debug for NameNotes {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("NameNotes")
+    }
+}
 
 /// What hears the person and speaks to them.
 #[derive(Debug)]
@@ -138,6 +174,8 @@ pub struct Engine {
     choice: Choice,
     settings: SessionSettings,
     reply_mode: SharedReplyMode,
+    manner: SharedManner,
+    names: NameNotes,
     sound: Option<Sound>,
     /// Tells of the sound until it is there.
     preparing: Option<UnboundedReceiver<News>>,
@@ -152,7 +190,8 @@ impl Engine {
     /// Meanwhile and after that the models that hear and speak are loaded from `models`, and first
     /// fetched to there if they are missing; sessions tell how far that is with
     /// [`EngineEvent::Preparing`]. It takes a second or two, and a few minutes the first time on a
-    /// Mac. Without `models` it answers in writing only. The voice is the one the settings name.
+    /// Mac. Without `models` it answers in writing only. It speaks in the voice of `manner`, not in
+    /// the one the settings name. `names` explains the names in what the person says.
     ///
     /// # Errors
     /// Returns an error when the service cannot be reached or does not let requests in.
@@ -160,11 +199,13 @@ impl Engine {
         mut chosen: watch::Receiver<ServiceConfig>,
         settings: SessionSettings,
         reply_mode: SharedReplyMode,
+        manner: SharedManner,
+        names: NameNotes,
         models: Option<&Path>,
     ) -> Result<Self, EngineError> {
         let config = chosen.borrow_and_update().clone();
         let service = Service::new(&config, &settings)?;
-        Self::start_with(service, chosen, settings, reply_mode, models).await
+        Self::start_with(service, chosen, settings, reply_mode, manner, names, models).await
     }
 
     async fn start_with(
@@ -172,12 +213,24 @@ impl Engine {
         chosen: watch::Receiver<ServiceConfig>,
         settings: SessionSettings,
         reply_mode: SharedReplyMode,
+        manner: SharedManner,
+        names: NameNotes,
         models: Option<&Path>,
     ) -> Result<Self, EngineError> {
-        let preparing = models.map(|folder| prepare(folder.to_owned(), settings.voice.clone()));
+        let preparing = models.map(|folder| prepare(folder.to_owned(), manner.get().voice));
         service.warm_up().await?;
         let choice = Choice { chosen, coming: JoinSet::new() };
-        Ok(Self { service, choice, settings, reply_mode, sound: None, preparing, has_run: false })
+        Ok(Self {
+            service,
+            choice,
+            settings,
+            reply_mode,
+            manner,
+            names,
+            sound: None,
+            preparing,
+            has_run: false,
+        })
     }
 
     /// Runs one session until `inputs` closes or the conversation should start afresh, which
@@ -194,9 +247,15 @@ impl Engine {
             let service = self.service.clone();
             tokio::spawn(async move { warm_up(&service).await });
         }
-        let session = Session::new(self.settings.clone(), self.reply_mode.clone());
+        let session = Session::new(
+            self.settings.clone(),
+            self.reply_mode.clone(),
+            self.manner.clone(),
+            self.names.clone(),
+        );
         let mut run = Run {
             service: &self.service,
+            manner: &self.manner,
             session,
             reading: None,
             last_event: Instant::now(),
@@ -250,6 +309,7 @@ enum Step {
 /// One session at work.
 struct Run<'a> {
     service: &'a Service,
+    manner: &'a SharedManner,
     session: Session,
     reading: Option<Reading>,
     /// When something last happened in the conversation.
@@ -362,12 +422,14 @@ impl Run<'_> {
                     self.reading = Some(self.service.ask(request));
                 }
                 (Action::HangUp, _) => self.reading = None,
-                (Action::Say(piece), Some(sound)) => sound.speaker.say(piece),
+                (Action::Say { piece, language }, Some(sound)) => {
+                    sound.speaker.say(Line { piece, language, style: self.manner.get().voice });
+                }
                 (Action::FinishSaying, Some(sound)) => sound.speaker.finish(),
                 (Action::FinishSaying, None) => actions.extend(self.session.said()),
                 (Action::BeSilent, Some(sound)) => sound.speaker.stop(),
                 (Action::ForgetSound, Some(sound)) => sound.listener.forget(),
-                (Action::Say(_) | Action::BeSilent | Action::ForgetSound, None) => {}
+                (Action::Say { .. } | Action::BeSilent | Action::ForgetSound, None) => {}
                 (Action::Tell(event), _) => {
                     if !on_event(event) {
                         return false;
@@ -456,9 +518,10 @@ impl From<Failure> for EngineError {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{Access, Engine, Failure, News, Service, ServiceConfig};
+    use super::{Access, Engine, Failure, NameNotes, News, Service, ServiceConfig};
     use crate::chatgpt::{Answer, pretend, signed_in};
     use crate::claude;
+    use crate::manner::SharedManner;
     use crate::protocol::SessionSettings;
     use crate::realtime::ApiKey;
     use crate::realtime::SessionEnd;
@@ -531,7 +594,10 @@ pub(crate) mod tests {
         let access = Access::AnthropicKey(ApiKey::new("test"));
         let config = ServiceConfig { access, model: "claude-haiku-5-5".to_owned(), effort: "low".to_owned() };
         let (choice, chosen) = watch::channel(config);
-        let engine = Engine::start_with(Service::Claude(service), chosen, settings, reply_mode, None);
+        let manner = SharedManner::default();
+        let service = Service::Claude(service);
+        let names = NameNotes::default();
+        let engine = Engine::start_with(service, chosen, settings, reply_mode, manner, names, None);
         Ok((engine.await?, choice))
     }
 

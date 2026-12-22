@@ -3,7 +3,13 @@
 #[cfg(target_os = "macos")]
 mod accounts;
 #[cfg(target_os = "macos")]
+mod app_events;
+#[cfg(target_os = "macos")]
 mod audio_check;
+#[cfg(target_os = "macos")]
+mod bar_demo;
+#[cfg(target_os = "macos")]
+mod bar_setting;
 #[cfg(target_os = "macos")]
 mod batch;
 #[cfg(target_os = "macos")]
@@ -24,13 +30,23 @@ mod doctor;
 mod documents;
 mod env_file;
 #[cfg(target_os = "macos")]
+mod farewell;
+#[cfg(target_os = "macos")]
+mod file_search;
+#[cfg(target_os = "macos")]
 mod gate;
 #[cfg(target_os = "macos")]
 mod key_store;
 #[cfg(target_os = "macos")]
 mod live;
 #[cfg(target_os = "macos")]
+mod manner_setting;
+#[cfg(target_os = "macos")]
 mod memory_dialog;
+#[cfg(target_os = "macos")]
+mod names;
+#[cfg(target_os = "macos")]
+mod names_setting;
 #[cfg(target_os = "macos")]
 mod phone_dialog;
 #[cfg(target_os = "macos")]
@@ -44,6 +60,12 @@ mod session_lock;
 mod session_log;
 #[cfg(target_os = "macos")]
 mod settings;
+#[cfg(target_os = "macos")]
+mod settings_demo;
+#[cfg(target_os = "macos")]
+mod settings_tool;
+#[cfg(target_os = "macos")]
+mod settings_window;
 #[cfg(target_os = "macos")]
 mod setup;
 #[cfg(target_os = "macos")]
@@ -142,6 +164,29 @@ enum CliCommand {
     Open(Box<OpenOptions>),
     /// Play a short test sound and report how well echo cancellation works here.
     AudioCheck,
+    /// Show which apps and folders of this Mac are heard in a phrase, as the model is told.
+    Names {
+        /// The phrase, as it was recognised.
+        said: Vec<String>,
+    },
+    /// Show the bar at the top of the screen with each thing it can say.
+    BarDemo {
+        /// Also write one PNG of the bar per thing into this folder.
+        #[arg(long)]
+        snapshots: Option<std::path::PathBuf>,
+        /// How far the middle of the bar is from the middle of the display, in points.
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        offset: f64,
+        /// Also open the field to write in. It takes the keyboard while it is shown.
+        #[arg(long)]
+        write: bool,
+    },
+    /// Show the settings window with made-up choices. Nothing is kept.
+    SettingsDemo {
+        /// Draw the window to this PNG file and exit.
+        #[arg(long)]
+        snapshot: Option<std::path::PathBuf>,
+    },
     /// Show the agent cursor in every mood. Nothing is clicked or typed.
     CursorDemo {
         /// Also write one PNG of the overlay per mood into this folder.
@@ -401,6 +446,18 @@ fn main() -> anyhow::Result<()> {
         }
         CliCommand::Logs { path, list } => show_logs(path, list),
         CliCommand::AudioCheck => audio_check::run(),
+        CliCommand::Names { said } => {
+            let names = osd_engine::local::names::Names::new(names::on_this_mac());
+            let note = names::note(&names, &said.join(" "));
+            print_stdout(&format!("{}\n", note.as_deref().unwrap_or("No names are heard.")));
+            Ok(())
+        }
+        CliCommand::BarDemo { snapshots, offset, write } => {
+            bar_demo::run(snapshots.map(|folder| resolve(base, &folder)), offset, write)
+        }
+        CliCommand::SettingsDemo { snapshot } => {
+            settings_demo::run(snapshot.map(|file| resolve(base, &file)))
+        }
         CliCommand::CursorDemo { snapshots, tour, frames, idle } => {
             cursor_demo::run(cursor_demo::DemoOptions {
                 snapshots: snapshots.map(|folder| resolve(base, &folder)),

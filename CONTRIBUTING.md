@@ -25,8 +25,8 @@ terminal happens to have.
 
 - **Pure logic stays pure.** Parsing, timing, session state and report wording live in
   modules with no I/O and are covered by unit tests. macOS calls live only in files named
-  `macos.rs`, `device.rs`, `voice_processing.rs`, `window.rs`, `doctor.rs` and
-  `status_item.rs`.
+  `macos.rs`, `device.rs`, `voice_processing.rs`, `window.rs`, `doctor.rs`, `status_item.rs`,
+  `bar_panel.rs`, `settings_window.rs` and `app_events.rs`.
 - **Every `unsafe` block has a `// SAFETY:` comment** saying why it is sound.
 - **No `unwrap` outside tests.** Return an error with context instead.
 - **A failed command stops its batch and releases every held key and button.** Never add a

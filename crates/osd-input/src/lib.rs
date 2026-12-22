@@ -17,7 +17,7 @@ pub mod macos;
 pub use executor::{Executor, ExecutorConfig, KEY_GAP};
 pub use geometry::{
     DesktopGeometry, DisplayGeometry, PictureGeometry, ScreenPoint, WindowOnScreen, front_window_of,
-    owners_under,
+    is_window_of_under, owners_under,
 };
 pub use key_watch::{
     ESCAPE_KEY_CODE, KeyDown, KeyWatch, PersonKey, RIGHT_OPTION_KEY_CODE, STOP_GESTURE_WINDOW,

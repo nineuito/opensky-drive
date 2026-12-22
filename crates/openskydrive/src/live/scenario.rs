@@ -42,8 +42,6 @@ pub(super) struct Harness {
     work: mpsc::Receiver<Work>,
     inputs: UnboundedReceiver<EngineInput>,
     let_go: mpsc::Receiver<()>,
-    /// The replies shown on the Mac's screen.
-    captions: mpsc::Receiver<String>,
     ending: mpsc::Receiver<Ending>,
     shared: Arc<Shared>,
     /// The speaker's queue, without a speaker.
@@ -80,6 +78,9 @@ impl Harness {
             is_chess_stopped: AtomicBool::new(false),
             is_watch_queued: AtomicBool::new(false),
             is_held: AtomicBool::new(false),
+            is_muted: AtomicBool::new(false),
+            is_writing: AtomicBool::new(false),
+            bar: Mutex::default(),
             is_reply_expected: AtomicBool::new(false),
             is_replying: AtomicBool::new(false),
             is_person_speaking: AtomicBool::new(false),
@@ -95,6 +96,7 @@ impl Harness {
             menu_seen: AtomicU64::new(0),
             reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
             chosen_reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
+            manner: SharedManner::default(),
             tutor_mode: osd_engine::tutor_mode::SharedTutorMode::default(),
             asks_first: AtomicBool::new(false),
             displays: Mutex::new(crate::displays::tests::only_the_mac()),
@@ -106,7 +108,6 @@ impl Harness {
         let (work, work_queue) = mpsc::channel();
         let (signals, signal_queue) = mpsc::channel();
         let (let_go, let_go_queue) = mpsc::channel();
-        let (captions, caption_queue) = mpsc::channel();
         let (ended, ending) = mpsc::channel();
         let playback = osd_audio::Playback::new(SAMPLE_RATE, SAMPLE_RATE);
         // Each scenario has its own flag, so scenarios running side by side never meet.
@@ -124,12 +125,12 @@ impl Harness {
             is_ready: Arc::new(AtomicBool::new(false)),
             call_turns: HashMap::new(),
             gate: gate::Gate::default(),
+            has_looked: false,
             signals: signals.clone(),
             transcript: batch::Transcript::default(),
             has_started: false,
             is_reply_active: false,
             is_reply_interrupted: false,
-            captions: Some(captions),
             meter: Arc::default(),
             board: None,
             instructed_tutor_mode: None,
@@ -139,6 +140,8 @@ impl Harness {
             last_words: String::new(),
             undone: None,
             show_phone_use: |_| {},
+            is_leaving: false,
+            kept_language: shared.manner.get().spoken,
         };
         std::thread::spawn(move || {
             let _ = ended.send(conductor.run(signal_queue));
@@ -148,7 +151,6 @@ impl Harness {
             work: work_queue,
             inputs: input_queue,
             let_go: let_go_queue,
-            captions: caption_queue,
             ending,
             shared,
             playback,
@@ -206,6 +208,11 @@ impl Harness {
         }
     }
 
+    /// What the bar says now.
+    fn in_bar(&self) -> Option<Line> {
+        self.shared.shown_in_bar(false).line
+    }
+
     fn next_input(&mut self) -> Option<EngineInput> {
         let deadline = Instant::now() + PATIENCE;
         loop {
@@ -232,6 +239,12 @@ pub(super) fn line(call_id: &str, line: &str, turn: u64) -> Work {
 /// is let go, and a fresh picture is taken.
 pub(super) fn interruption() -> Vec<Step> {
     vec![Step::Input(EngineInput::Cancel), Step::LetGo, Step::Work(Work::Picture)]
+}
+
+/// What words said over the assistant send: they stop it as [`interruption`] does, but a reply
+/// to them may be on its way, and the screen was looked at when they began.
+pub(super) fn spoken_interruption() -> Vec<Step> {
+    vec![Step::Input(EngineInput::Yield), Step::LetGo]
 }
 
 #[cfg(test)]
@@ -555,6 +568,7 @@ mod tests {
             Step::Work(Work::Picture),
             event(EngineEvent::ResponseStarted { is_cancelled: false }),
             event(EngineEvent::SpeechStarted),
+            Step::Work(Work::Picture),
             Step::Check("paused", |shared| shared.is_held.load(Ordering::SeqCst)),
             event(EngineEvent::SpeechStopped { item_id: "i1".to_owned() }),
             event(EngineEvent::UserText {
@@ -562,7 +576,7 @@ mod tests {
                 text: "stop, open mail instead".to_owned(),
             }),
         ]);
-        harness.play(then(interruption(), vec![Step::Work(Work::Reply)]));
+        harness.play(then(spoken_interruption(), vec![Step::Work(Work::Reply)]));
         harness.play(vec![Step::Check("no longer paused", |shared| !shared.is_held.load(Ordering::SeqCst))]);
     }
 
@@ -573,6 +587,7 @@ mod tests {
             Step::Work(Work::Picture),
             event(EngineEvent::ResponseStarted { is_cancelled: false }),
             event(EngineEvent::SpeechStarted),
+            Step::Work(Work::Picture),
             event(EngineEvent::SpeechStopped { item_id: "i1".to_owned() }),
             event(EngineEvent::UserText { item_id: "i1".to_owned(), text: "hm".to_owned() }),
             Step::Input(EngineInput::Discard("i1".to_owned())),
@@ -734,12 +749,13 @@ mod tests {
                 busy_session(),
                 vec![
                     event(EngineEvent::SpeechStarted),
+                    Step::Work(Work::Picture),
                     Step::Check("paused", |shared| shared.is_held.load(Ordering::SeqCst)),
                     event(EngineEvent::SpeechStopped { item_id: "i1".to_owned() }),
                     Step::Send(Signal::WordsOverdue("i1".to_owned())),
                 ],
             ),
-            interruption(),
+            spoken_interruption(),
         ));
         harness.play(vec![
             Step::Work(Work::Reply),
@@ -749,6 +765,102 @@ mod tests {
             Step::Quiet,
             Step::Check("still one new turn", |shared| shared.turn() == 1),
         ]);
+    }
+
+    #[test]
+    fn the_screen_is_looked_at_while_words_are_said_over_the_last_sounds_of_a_reply() {
+        let mut harness = Harness::start(&[]);
+        harness.play(then(
+            busy_session(),
+            vec![event(EngineEvent::Audio(vec![0; 4800])), reply_done("completed")],
+        ));
+        wait_for_queued_audio(&harness.playback);
+        harness.play(vec![
+            event(EngineEvent::SpeechStarted),
+            Step::Work(Work::Picture),
+            Step::Check("paused", |shared| shared.is_held.load(Ordering::SeqCst)),
+            event(EngineEvent::SpeechStopped { item_id: "i1".to_owned() }),
+            event(EngineEvent::UserText { item_id: "i1".to_owned(), text: "А коротше?".to_owned() }),
+        ]);
+        harness.play(then(spoken_interruption(), vec![Step::Work(Work::Reply), Step::Quiet]));
+    }
+
+    #[test]
+    fn the_screen_is_looked_at_after_words_that_stop_a_batch() {
+        let mut harness = Harness::start(&[]);
+        harness.play(then(
+            busy_session(),
+            vec![
+                command("c1", "click 1,1"),
+                Step::Work(line("c1", "click 1,1", 0)),
+                event(EngineEvent::SpeechStarted),
+                Step::Check("paused", |shared| shared.is_held.load(Ordering::SeqCst)),
+                Step::Quiet,
+                event(EngineEvent::SpeechStopped { item_id: "i1".to_owned() }),
+                event(EngineEvent::UserText { item_id: "i1".to_owned(), text: "Не туди".to_owned() }),
+            ],
+        ));
+        harness.play(then(
+            spoken_interruption(),
+            vec![Step::Work(Work::Picture), Step::Work(Work::Reply), Step::Quiet],
+        ));
+    }
+
+    /// What the app says as it closes, up to the end of it.
+    fn said_goodbye() -> Vec<Step> {
+        vec![
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            event(EngineEvent::AssistantText("До зв'язку.".to_owned())),
+            reply_done("completed"),
+            Step::LetGo,
+            Step::Ends(Ending::Exit(0)),
+        ]
+    }
+
+    #[test]
+    fn ending_the_conversation_by_voice_says_goodbye_and_closes_the_app() {
+        let mut harness = Harness::start(&[]);
+        harness.play(then(
+            busy_session(),
+            vec![
+                event(EngineEvent::SpeechStarted),
+                Step::Work(Work::Picture),
+                event(EngineEvent::SpeechStopped { item_id: "i1".to_owned() }),
+                user_text("i1", "Окей, кінець зв'язку."),
+            ],
+        ));
+        harness.play(then(interruption(), vec![Step::Input(EngineInput::Say("До зв'язку.".to_owned()))]));
+        // The reply that was cut off ends first; the goodbye is the one after it.
+        harness.play(vec![reply_done("cancelled"), Step::Quiet]);
+        harness.play(said_goodbye());
+        assert!(harness.is_shutting_down.load(Ordering::SeqCst), "nothing new may start");
+    }
+
+    #[test]
+    fn the_model_closes_the_app_after_its_own_goodbye_or_with_the_apps() {
+        let closes = || EngineEvent::ToolCall {
+            call_id: "e1".to_owned(),
+            name: farewell::TOOL_NAME.to_owned(),
+            arguments: "{}".to_owned(),
+        };
+        let mut harness = Harness::start(&[]);
+        harness.play(then(
+            busy_session(),
+            vec![
+                event(EngineEvent::AssistantText("Бувай!".to_owned())),
+                event(closes()),
+                Step::Quiet,
+                reply_done("completed"),
+                Step::LetGo,
+                Step::Ends(Ending::Exit(0)),
+            ],
+        ));
+        let mut harness = Harness::start(&[]);
+        harness.play(then(
+            busy_session(),
+            vec![event(closes()), Step::Input(EngineInput::Say("До зв'язку.".to_owned()))],
+        ));
+        harness.play(said_goodbye());
     }
 
     #[test]
@@ -769,6 +881,7 @@ mod tests {
             Step::Work(Work::Picture),
             event(EngineEvent::ResponseStarted { is_cancelled: false }),
             event(EngineEvent::SpeechStarted),
+            Step::Work(Work::Picture),
             Step::Check("paused", |shared| shared.is_held.load(Ordering::SeqCst)),
             event(EngineEvent::SpeechStopped { item_id: "i1".to_owned() }),
             event(EngineEvent::UserText { item_id: "i1".to_owned(), text: "Yeah.".to_owned() }),
@@ -787,11 +900,12 @@ mod tests {
                 busy_session(),
                 vec![
                     event(EngineEvent::SpeechStarted),
+                    Step::Work(Work::Picture),
                     event(EngineEvent::SpeechStopped { item_id: "i1".to_owned() }),
                     event(EngineEvent::UserText { item_id: "i1".to_owned(), text: "Okay.".to_owned() }),
                 ],
             ),
-            interruption(),
+            spoken_interruption(),
         ));
         harness.play(vec![Step::Work(Work::Reply), Step::Quiet]);
     }
@@ -897,6 +1011,7 @@ mod tests {
             Step::Work(Work::Picture),
             event(EngineEvent::ResponseStarted { is_cancelled: false }),
             event(EngineEvent::SpeechStarted),
+            Step::Work(Work::Picture),
             Step::Check("paused", |shared| shared.is_held.load(Ordering::SeqCst)),
             event(EngineEvent::SpeechStarted),
             Step::Check("heard", |shared| shared.is_person_speaking.load(Ordering::SeqCst)),
@@ -1429,7 +1544,7 @@ mod tests {
                 ],
             ),
             vec![
-                Step::Input(EngineInput::Cancel),
+                Step::Input(EngineInput::Yield),
                 Step::LetGo,
                 Step::Work(Work::Picture),
                 Step::Work(Work::Reply),
@@ -1630,6 +1745,7 @@ mod tests {
         vec![
             event(EngineEvent::ResponseStarted { is_cancelled: false }),
             event(EngineEvent::SpeechStarted),
+            Step::Work(Work::Picture),
             Step::Check("paused", |shared| shared.is_held.load(Ordering::SeqCst)),
             event(EngineEvent::SpeechStopped { item_id: "i1".to_owned() }),
             user_text("i1", text),
@@ -1796,7 +1912,7 @@ mod tests {
         let mut harness = Harness::start(&[]);
         harness.play(planned_session());
         harness.play(said_while_busy("Stop the music and open Spotify."));
-        harness.play(then(interruption(), vec![Step::Work(Work::Reply)]));
+        harness.play(then(spoken_interruption(), vec![Step::Work(Work::Reply)]));
         harness.play(vec![
             Step::Check("the task was not stopped", |shared| shared.task().is_open()),
             Step::Quiet,
@@ -1809,10 +1925,11 @@ mod tests {
         harness.play(busy_session());
         harness.play(vec![
             event(EngineEvent::SpeechStarted),
+            Step::Work(Work::Picture),
             event(EngineEvent::SpeechStopped { item_id: "i1".to_owned() }),
             user_text("i1", "Stop."),
         ]);
-        harness.play(then(interruption(), vec![Step::Work(Work::Reply)]));
+        harness.play(then(spoken_interruption(), vec![Step::Work(Work::Reply)]));
         harness.play(vec![Step::Quiet]);
     }
 
@@ -2008,7 +2125,7 @@ mod tests {
         ]);
         let expected = [(Speaker::Person, "Котра година?"), (Speaker::Assistant, "Десята.")];
         assert_eq!(lines_on_the_phone(&harness), expected.map(|(from, text)| (from, text.to_owned())));
-        assert!(harness.captions.try_recv().is_err(), "nobody reads it on the Mac's screen");
+        assert_eq!(harness.in_bar(), Some(Line::Heard("Котра година?".to_owned())), "not the reply");
         harness.play(vec![
             Step::Send(Signal::BackAtMac),
             Step::InputWhere("the note that they are back and replies are spoken", |input| {
@@ -2023,7 +2140,84 @@ mod tests {
             reply_done("completed"),
             Step::Quiet,
         ]);
-        assert_eq!(harness.captions.try_recv().as_deref(), Ok("Вітаю."));
+        assert_eq!(harness.in_bar(), Some(Line::Said("Вітаю.".to_owned())));
+    }
+
+    #[test]
+    fn the_bar_tells_what_is_heard_and_what_is_answered() {
+        let mut harness = Harness::start(&[]);
+        harness.play(vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            event(EngineEvent::SpeechStarted),
+            Step::Work(Work::Picture),
+            event(EngineEvent::Hearing("Котра".to_owned())),
+            Step::Quiet,
+        ]);
+        assert_eq!(harness.in_bar(), Some(Line::Heard("Котра…".to_owned())));
+        harness.play(vec![
+            event(EngineEvent::SpeechStopped { item_id: "i1".to_owned() }),
+            user_text("i1", "Котра година?"),
+            Step::Work(Work::Reply),
+            Step::Quiet,
+        ]);
+        assert_eq!(harness.in_bar(), Some(Line::Heard("Котра година?".to_owned())));
+        harness.shared.reply_mode.set(ReplyMode::Text);
+        harness.play(vec![
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            event(EngineEvent::AssistantText("Десята".to_owned())),
+            event(EngineEvent::AssistantText(" рівно.".to_owned())),
+            reply_done("completed"),
+            Step::Quiet,
+        ]);
+        assert_eq!(harness.in_bar(), Some(Line::Written("Десята рівно.".to_owned())));
+    }
+
+    #[test]
+    fn while_the_person_writes_in_the_bar_the_assistant_waits() {
+        let mut harness = Harness::start(&[]);
+        harness.shared.is_writing.store(true, Ordering::SeqCst);
+        harness.play(then(
+            busy_session(),
+            vec![
+                Step::Send(Signal::Writing(true)),
+                Step::Check("it is held", |shared| shared.is_held.load(Ordering::SeqCst)),
+                // A noise that comes and goes lets nothing go on either.
+                event(EngineEvent::SpeechStarted),
+                Step::Work(Work::Picture),
+                event(EngineEvent::SpeechStopped { item_id: "n1".to_owned() }),
+                user_text("n1", ""),
+                Step::Input(EngineInput::Discard("n1".to_owned())),
+                Step::Check("it is still held", |shared| shared.is_held.load(Ordering::SeqCst)),
+                Step::Quiet,
+            ],
+        ));
+        harness.shared.is_writing.store(false, Ordering::SeqCst);
+        harness.play(vec![
+            Step::Send(Signal::Writing(false)),
+            Step::Check("it goes on", |shared| !shared.is_held.load(Ordering::SeqCst)),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
+    fn what_is_written_in_the_bar_is_answered_like_speech() {
+        let mut harness = Harness::start(&[]);
+        harness.play(vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            Step::Send(Signal::Written("Відкрий пошту".to_owned())),
+            Step::Work(Work::Picture),
+            Step::Work(Work::Say("Відкрий пошту".to_owned())),
+            Step::Check("they are at the Mac", |shared| !shared.is_on_phone.load(Ordering::SeqCst)),
+            Step::Quiet,
+        ]);
+        assert_eq!(harness.in_bar(), Some(Line::Heard("Відкрий пошту".to_owned())));
+        harness.play(vec![
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            Step::Send(Signal::Written("кінець зв'язку".to_owned())),
+        ]);
+        harness.play(then(interruption(), vec![Step::Input(EngineInput::Say("До зв'язку.".to_owned()))]));
     }
 
     #[test]

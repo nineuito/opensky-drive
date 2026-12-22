@@ -532,22 +532,41 @@ fn parse_open(rest: &str) -> Result<Command, ParseError> {
     Ok(Command::Open(rest.to_owned()))
 }
 
-/// Parses `window left|right|maximize|minimize|close|display N`.
+/// Parses `window left|right|maximize|center [SIZE]|fullscreen [off]|minimize|close|display N`.
 fn parse_window(rest: &str) -> Result<Command, ParseError> {
-    let action = match rest.to_ascii_lowercase().as_str() {
+    const USAGE: &str = "window left, window right, window maximize, window center, window center 60x80, window fullscreen, window fullscreen off, window minimize, window close or window display N; it acts on the frontmost window";
+    let rest = rest.to_ascii_lowercase();
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    if let ["center" | "centre", size @ ..] = words.as_slice() {
+        let size = match size {
+            [] => None,
+            [size] => Some(window_size(size).ok_or_else(|| usage("window", USAGE))?),
+            _ => return Err(usage("window", USAGE)),
+        };
+        return Ok(Command::Window(WindowAction::Center(size)));
+    }
+    let action = match words.join(" ").as_str() {
         "left" => WindowAction::Left,
         "right" => WindowAction::Right,
         "maximize" | "maximise" => WindowAction::Maximize,
+        "fullscreen" | "fullscreen on" => WindowAction::FullScreen(true),
+        "fullscreen off" => WindowAction::FullScreen(false),
         "minimize" | "minimise" => WindowAction::Minimize,
         "close" => WindowAction::Close,
-        other => WindowAction::ToDisplay(named_display(other).ok_or_else(|| {
-            usage(
-                "window",
-                "window left, window right, window maximize, window minimize, window close or window display N; it acts on the frontmost window",
-            )
-        })?),
+        other => WindowAction::ToDisplay(named_display(other).ok_or_else(|| usage("window", USAGE))?),
     };
     Ok(Command::Window(action))
+}
+
+/// The share of the screen's width and height in `60x80`, or in `60` for both, in hundredths.
+fn window_size(text: &str) -> Option<(u32, u32)> {
+    /// A smaller window could not be used.
+    const SHARES: std::ops::RangeInclusive<u32> = 20..=100;
+    let share = |text: &str| text.trim_end_matches('%').parse().ok().filter(|share| SHARES.contains(share));
+    match text.split_once('x') {
+        Some((width, height)) => Some((share(width)?, share(height)?)),
+        None => share(text).map(|share| (share, share)),
+    }
 }
 
 /// Parses `on display N`.
@@ -1476,6 +1495,12 @@ mod tests {
             ("WINDOW Maximise", WindowAction::Maximize),
             ("window minimize", WindowAction::Minimize),
             ("window  minimise ", WindowAction::Minimize),
+            ("window center", WindowAction::Center(None)),
+            ("window centre 70", WindowAction::Center(Some((70, 70)))),
+            ("window center 60x80", WindowAction::Center(Some((60, 80)))),
+            ("window center 60%x80%", WindowAction::Center(Some((60, 80)))),
+            ("window fullscreen", WindowAction::FullScreen(true)),
+            ("window fullscreen off", WindowAction::FullScreen(false)),
             ("window close", WindowAction::Close),
         ];
         for (line, action) in cases {
@@ -1485,7 +1510,18 @@ mod tests {
 
     #[test]
     fn rejects_window_commands_that_name_no_known_action() {
-        for line in ["window", "window up", "window left right", "window close Safari", "window 100,100"] {
+        for line in [
+            "window",
+            "window up",
+            "window left right",
+            "window close Safari",
+            "window 100,100",
+            "window center 5",
+            "window center 60x",
+            "window center 60x800",
+            "window center 60 80",
+            "window fullscreen 2",
+        ] {
             assert!(parse_line(line).is_err(), "{line}");
         }
     }

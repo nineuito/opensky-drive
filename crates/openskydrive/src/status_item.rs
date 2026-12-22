@@ -1,7 +1,7 @@
-//! The menu-bar item: shows that a session is running and offers Stop, Quit and switches for
-//! the assistant's cursor, for spoken replies and for asking before risky clicks, the tutor mode,
-//! the model that answers, the memory and the way in from the phone. When a newer version is
-//! known, a line in the menu says so.
+//! The menu-bar item: shows that a session is running and offers Stop, Quit, the settings and
+//! switches for the assistant's cursor, for spoken replies and for asking before risky clicks, the
+//! tutor mode, the model that answers, the memory and the way in from the phone. When a newer
+//! version is known, a line in the menu says so.
 
 use crate::brain_dialog::MANAGE_USAGE;
 use crate::brains::Kind;
@@ -16,8 +16,11 @@ use objc2_app_kit::{
     NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURL, ns_string};
+use osd_engine::local::Language;
+use osd_engine::manner::Manner;
 use osd_engine::tutor_mode::TutorMode;
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 /// Marks the menu line that tells of a newer version, so it can be found again.
@@ -27,8 +30,13 @@ const TASK_TOGGLE_TAG: isize = 2;
 const TASK_STOP_TAG: isize = 3;
 /// Marks the first line of the menu, which tells of the task while one is open.
 const HEADER_TAG: isize = 4;
-/// Marks the switch for spoken replies, whose tick is brought up to date when the menu opens.
+/// Mark the switches, whose ticks are brought up to date when the menu opens.
 const REPLY_TAG: isize = 5;
+const CURSOR_TAG: isize = 13;
+const ASKS_FIRST_TAG: isize = 14;
+const REMEMBER_TAG: isize = 1;
+/// Marks the "Memory" line, whose submenu holds the switch.
+const MEMORY_TAG: isize = 15;
 /// The first line of the menu while no task is open.
 const HEADER: &str = "OpenSkyDrive is listening";
 /// Marks the menu line that shows the cost so far.
@@ -122,6 +130,18 @@ pub struct BrainsShown {
     pub answering: String,
 }
 
+/// What the settings of the voice do.
+pub struct VoiceActions {
+    /// The voice and the language now; the model can change them too.
+    pub manner: Box<dyn Fn() -> Manner>,
+    /// Has it speak in the voice with this name.
+    pub on_voice: Box<dyn Fn(&str)>,
+    /// Has it answer in this language, or in the one the person speaks.
+    pub on_language: Box<dyn Fn(Option<Language>)>,
+    /// Lets the person hear the voice.
+    pub on_sample: Box<dyn Fn()>,
+}
+
 /// What the lines of the menu's "Brain" do.
 pub struct BrainActions {
     /// What there is to choose from; read each time the menu opens.
@@ -160,8 +180,16 @@ pub struct PhoneActions {
     pub on_new_link: Box<dyn Fn()>,
 }
 
-/// What the menu's commands do.
+/// What the commands of the menu, and those of the settings window, do.
 pub struct Actions {
+    /// Opens the settings window.
+    pub on_settings: Box<dyn Fn()>,
+    /// The voice; `None` with a realtime model, which brings its own.
+    pub voice: Option<VoiceActions>,
+    /// The names the person wrote down for the assistant to know, one per line.
+    pub names: Box<dyn Fn() -> String>,
+    /// Keeps the names as they are written now.
+    pub on_names: Box<dyn Fn(String)>,
     /// Whether the assistant's cursor is shown; the menu item's tick follows it.
     pub is_cursor_shown: Cell<bool>,
     /// Shows or hides the assistant's cursor.
@@ -194,7 +222,7 @@ pub struct Actions {
     /// Stop what the assistant is saying and doing; the session goes on.
     pub on_stop: Box<dyn Fn()>,
     /// End the session and the app.
-    pub on_quit: Box<dyn Fn()>,
+    pub on_quit: Rc<dyn Fn()>,
     /// Pause a running task, or resume a paused one, as the menu showed it when it opened.
     pub on_task_toggle: Box<dyn Fn(TaskShown)>,
     /// How the task stood when the menu last opened. Clicking the menu is itself the person's
@@ -222,7 +250,7 @@ define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "OpenSkyDriveMenuTarget"]
-    #[ivars = Actions]
+    #[ivars = Rc<Actions>]
     struct MenuTarget;
 
     impl MenuTarget {
@@ -231,35 +259,30 @@ define_class!(
             (self.ivars().on_stop)();
         }
 
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _sender: Option<&AnyObject>) {
+            (self.ivars().on_settings)();
+        }
+
+        // The ticks are set again each time the menu opens.
         #[unsafe(method(toggleCursor:))]
-        fn toggle_cursor(&self, sender: Option<&AnyObject>) {
+        fn toggle_cursor(&self, _sender: Option<&AnyObject>) {
             let actions = self.ivars();
             let is_shown = !actions.is_cursor_shown.get();
             actions.is_cursor_shown.set(is_shown);
-            if let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) {
-                item.setState(tick(is_shown));
-            }
             (actions.on_cursor_shown)(is_shown);
         }
 
         #[unsafe(method(toggleReplySpoken:))]
-        fn toggle_reply_spoken(&self, sender: Option<&AnyObject>) {
+        fn toggle_reply_spoken(&self, _sender: Option<&AnyObject>) {
             let actions = self.ivars();
-            let is_spoken = !(actions.is_reply_spoken)();
-            if let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) {
-                item.setState(tick(is_spoken));
-            }
-            (actions.on_reply_spoken)(is_spoken);
+            (actions.on_reply_spoken)(!(actions.is_reply_spoken)());
         }
 
         #[unsafe(method(toggleAsksFirst:))]
-        fn toggle_asks_first(&self, sender: Option<&AnyObject>) {
+        fn toggle_asks_first(&self, _sender: Option<&AnyObject>) {
             let actions = self.ivars();
-            let is_on = !(actions.asks_first)();
-            if let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) {
-                item.setState(tick(is_on));
-            }
-            (actions.on_asks_first)(is_on);
+            (actions.on_asks_first)(!(actions.asks_first)());
         }
 
         #[unsafe(method(chooseBrain:))]
@@ -299,13 +322,10 @@ define_class!(
         }
 
         #[unsafe(method(toggleMemory:))]
-        fn toggle_memory(&self, sender: Option<&AnyObject>) {
-            let Some(memory) = &self.ivars().memory else { return };
-            let is_on = !(memory.is_on)();
-            if let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) {
-                item.setState(tick(is_on));
+        fn toggle_memory(&self, _sender: Option<&AnyObject>) {
+            if let Some(memory) = &self.ivars().memory {
+                (memory.on_switch)(!(memory.is_on)());
             }
-            (memory.on_switch)(is_on);
         }
 
         #[unsafe(method(showMemory:))]
@@ -324,7 +344,6 @@ define_class!(
 
         #[unsafe(method(togglePhone:))]
         fn toggle_phone(&self, _sender: Option<&AnyObject>) {
-            // The tick is set again each time the menu opens.
             let phone = &self.ivars().phone;
             (phone.on_switch)(!(phone.is_on)());
         }
@@ -343,7 +362,6 @@ define_class!(
         fn choose_tutor_mode(&self, sender: Option<&AnyObject>) {
             let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) else { return };
             let Some(mode) = tutor_mode_for_tag(item.tag()) else { return };
-            // The ticks are set again from the mode each time the menu opens.
             (self.ivars().on_tutor_mode)(mode);
         }
 
@@ -391,8 +409,20 @@ define_class!(
                 let line = (self.ivars().task_line)();
                 header.setTitle(&NSString::from_str(line.as_deref().unwrap_or(HEADER)));
             }
-            if let Some(item) = menu.itemWithTag(REPLY_TAG) {
-                item.setState(tick((self.ivars().is_reply_spoken)()));
+            for (tag, is_on) in [
+                (REPLY_TAG, (self.ivars().is_reply_spoken)()),
+                (CURSOR_TAG, self.ivars().is_cursor_shown.get()),
+                (ASKS_FIRST_TAG, (self.ivars().asks_first)()),
+            ] {
+                if let Some(item) = menu.itemWithTag(tag) {
+                    item.setState(tick(is_on));
+                }
+            }
+            if let Some(memory) = &self.ivars().memory
+                && let Some(submenu) = menu.itemWithTag(MEMORY_TAG).and_then(|item| item.submenu())
+                && let Some(switch) = submenu.itemWithTag(REMEMBER_TAG)
+            {
+                switch.setState(tick((memory.is_on)()));
             }
             if let Some(submenu) = menu.itemWithTag(TUTOR_TAG).and_then(|item| item.submenu()) {
                 tick_tutor_mode(&submenu, (self.ivars().tutor_mode)());
@@ -431,7 +461,7 @@ define_class!(
 );
 
 impl MenuTarget {
-    fn new(mtm: MainThreadMarker, actions: Actions) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, actions: Rc<Actions>) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(actions);
         // SAFETY: the designated initialiser of the superclass, called once on a freshly
         // allocated object whose fields are set.
@@ -476,7 +506,7 @@ fn title(is_on_phone: bool) -> &'static NSString {
 }
 
 /// Puts the item in the menu bar.
-pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
+pub fn install(mtm: MainThreadMarker, actions: Rc<Actions>) -> StatusItem {
     let target = MenuTarget::new(mtm, actions);
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = item.button(mtm) {
@@ -506,16 +536,15 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     task_stop.setHidden(true);
     menu.addItem(&task_stop);
     let cursor = menu_item(mtm, ns_string!("Show Cursor"), Some(sel!(toggleCursor:)), &target);
-    cursor.setState(tick(target.ivars().is_cursor_shown.get()));
+    cursor.setTag(CURSOR_TAG);
     menu.addItem(&cursor);
     let reply = menu_item(mtm, ns_string!("Speak Replies"), Some(sel!(toggleReplySpoken:)), &target);
     reply.setTag(REPLY_TAG);
-    reply.setState(tick((target.ivars().is_reply_spoken)()));
     reply.setEnabled(target.ivars().can_speak);
     menu.addItem(&reply);
     let asks_first =
         menu_item(mtm, ns_string!("Ask Before Risky Clicks"), Some(sel!(toggleAsksFirst:)), &target);
-    asks_first.setState(tick((target.ivars().asks_first)()));
+    asks_first.setTag(ASKS_FIRST_TAG);
     menu.addItem(&asks_first);
     let tutor = menu_item(mtm, ns_string!("Tutor"), None, &target);
     tutor.setTag(TUTOR_TAG);
@@ -539,11 +568,11 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
         brain.setSubmenu(Some(&lines));
         menu.addItem(&brain);
     }
-    if let Some(memory) = &target.ivars().memory {
+    if target.ivars().memory.is_some() {
         let lines = NSMenu::new(mtm);
         lines.setAutoenablesItems(false);
         let switch = menu_item(mtm, ns_string!("Remember What I Do"), Some(sel!(toggleMemory:)), &target);
-        switch.setState(tick((memory.is_on)()));
+        switch.setTag(REMEMBER_TAG);
         lines.addItem(&switch);
         lines.addItem(&menu_item(mtm, ns_string!("Show Memory…"), Some(sel!(showMemory:)), &target));
         lines.addItem(&menu_item(
@@ -553,6 +582,7 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
             &target,
         ));
         let line = menu_item(mtm, ns_string!("Memory"), None, &target);
+        line.setTag(MEMORY_TAG);
         line.setSubmenu(Some(&lines));
         menu.addItem(&line);
     }
@@ -578,6 +608,7 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     update.setHidden(true);
     menu.addItem(&update);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
+    menu.addItem(&menu_item(mtm, ns_string!("Settings…"), Some(sel!(openSettings:)), &target));
     menu.addItem(&menu_item(mtm, ns_string!("Quit OpenSkyDrive"), Some(sel!(quit:)), &target));
     // The menu does not retain its delegate; `StatusItem` keeps the target alive.
     menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
@@ -637,7 +668,7 @@ fn write_brains(submenu: &NSMenu, shown: &BrainsShown, target: &MenuTarget) {
 }
 
 /// The line that says whose ChatGPT plan there is, and whether it `is_in_use`.
-fn plan_title(person: Option<&str>, is_in_use: bool) -> String {
+pub fn plan_title(person: Option<&str>, is_in_use: bool) -> String {
     let title = if is_in_use { "Using ChatGPT plan" } else { "Signed in to ChatGPT" };
     person.map_or_else(|| title.to_owned(), |person| format!("{title} ({person})"))
 }
@@ -693,7 +724,7 @@ mod tests {
             assert_eq!(TutorMode::from_word(mode.title()), Some(mode));
         }
         // The other lines' tags are never taken for a mode.
-        for tag in [0, 1, 2, 3, 4, 5, 6, 7, 9, 13, -1, -10, 100, isize::MIN, isize::MAX] {
+        for tag in [0, 1, 2, 3, 4, 5, 6, 7, 9, 13, 14, 15, -1, -10, 100, isize::MIN, isize::MAX] {
             assert_eq!(tutor_mode_for_tag(tag), None, "{tag}");
         }
     }

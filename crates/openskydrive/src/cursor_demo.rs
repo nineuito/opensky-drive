@@ -69,7 +69,7 @@ pub fn run(options: DemoOptions) -> anyhow::Result<()> {
     std::thread::spawn(move || {
         if let Some(seconds) = options.idle_seconds {
             overlay.set_cursor(centre);
-            overlay.set_cursor_mood(Mood::Idle);
+            overlay.set_mood(Mood::Idle);
             std::thread::sleep(Duration::from_secs(seconds));
         } else if options.is_tour {
             let recorder =
@@ -90,7 +90,7 @@ pub fn run(options: DemoOptions) -> anyhow::Result<()> {
 fn play(overlay: OverlayHandle, centre: Point, snapshots: Option<&Path>) {
     overlay.set_cursor(centre);
     for (mood, name) in MOODS {
-        overlay.set_cursor_mood(mood);
+        overlay.set_mood(mood);
         // Drawn after the mood starts on purpose: a drawing must not stop the cursor's movement.
         label(overlay, centre, name);
         if matches!(mood, Mood::Listening | Mood::Speaking) {
@@ -106,7 +106,7 @@ fn play(overlay: OverlayHandle, centre: Point, snapshots: Option<&Path>) {
     // A task of four steps fills the progress arc, then it goes away.
     label(overlay, centre, "progress");
     for done in 0..=4 {
-        overlay.set_cursor_progress(Some((done, 4)));
+        overlay.set_cursor_progress(Some(f64::from(done) / 4.0));
         std::thread::sleep(MOOD_TIME / 4);
     }
     overlay.set_cursor_progress(None);
@@ -127,7 +127,7 @@ fn play(overlay: OverlayHandle, centre: Point, snapshots: Option<&Path>) {
         }
         std::thread::sleep(FLIGHT_TIME);
     }
-    overlay.set_cursor_mood(Mood::Idle);
+    overlay.set_mood(Mood::Idle);
     label(overlay, centre, "off");
     overlay.set_cursor_enabled(false);
     std::thread::sleep(MOOD_TIME / 2);
@@ -142,7 +142,7 @@ fn tour(overlay: OverlayHandle, centre: Point) {
     let pause = |milliseconds: u64| std::thread::sleep(Duration::from_millis(milliseconds));
     let (far_x, far_y) = TOUR_REACH;
     overlay.set_cursor(centre);
-    overlay.set_cursor_mood(Mood::Idle);
+    overlay.set_mood(Mood::Idle);
     label(overlay, centre, "resting");
     pause(3500);
     label(overlay, centre, "short hops");
@@ -171,7 +171,7 @@ fn tour(overlay: OverlayHandle, centre: Point) {
         pause(wait);
     }
     for (mood, name) in MOODS {
-        overlay.set_cursor_mood(mood);
+        overlay.set_mood(mood);
         label(overlay, centre, name);
         if matches!(mood, Mood::Listening | Mood::Speaking) {
             pretend_voice(overlay, Duration::from_millis(1800));
@@ -179,10 +179,10 @@ fn tour(overlay: OverlayHandle, centre: Point) {
             pause(1800);
         }
     }
-    overlay.set_cursor_mood(Mood::Idle);
+    overlay.set_mood(Mood::Idle);
     label(overlay, centre, "progress");
     for done in 0..=4 {
-        overlay.set_cursor_progress(Some((done, 4)));
+        overlay.set_cursor_progress(Some(f64::from(done) / 4.0));
         pause(550);
     }
     overlay.set_cursor_progress(None);
@@ -269,10 +269,10 @@ fn pretend_voice(overlay: OverlayHandle, time: Duration) {
         let syllable = (seconds * std::f64::consts::TAU * 2.5).sin().max(0.0);
         let phrase = 0.6 + 0.4 * (seconds * std::f64::consts::TAU * 0.4).sin();
         level = osd_overlay::cursor::follow_level(level, syllable * phrase);
-        overlay.set_cursor_level(level);
+        overlay.set_level(level);
         std::thread::sleep(tick);
     }
-    overlay.set_cursor_level(0.0);
+    overlay.set_level(0.0);
 }
 
 /// Writes a picture of the overlay as it is at this moment, when a folder was given.

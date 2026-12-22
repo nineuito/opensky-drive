@@ -21,8 +21,7 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString, ns_string};
 use objc2_quartz_core::{
-    CABasicAnimation, CALayer, CAMediaTiming, CAShapeLayer, CATextLayer, CATransaction, kCALineCapRound,
-    kCALineJoinRound,
+    CABasicAnimation, CALayer, CAMediaTiming, CAShapeLayer, CATextLayer, kCALineCapRound, kCALineJoinRound,
 };
 use osd_command::{Color, Command, Point, Shape, ShapeKind};
 use std::collections::HashMap;
@@ -32,12 +31,6 @@ use std::path::Path;
 const STROKE_ANIMATION_SECONDS: f64 = 0.22;
 /// Padding around label text, in points.
 const LABEL_PADDING: CGFloat = 5.0;
-/// The task pill's text size, in points.
-const HUD_FONT_SIZE: CGFloat = 13.0;
-/// The task pill's padding, in points.
-const HUD_PADDING: CGFloat = 7.0;
-/// How far below the top of the screen the task pill sits, in points: under the menu bar.
-const HUD_TOP: CGFloat = 34.0;
 
 /// The overlay window and everything drawn in it. Lives on the main thread.
 pub struct OverlayWindow {
@@ -46,8 +39,6 @@ pub struct OverlayWindow {
     cursor: CursorLayer,
     layers: HashMap<ShapeKey, Retained<CALayer>>,
     scene: Scene,
-    /// The task pill, when a task is open. Kept apart from the drawings, so `clear` leaves it.
-    hud: Option<(Retained<CALayer>, Retained<CATextLayer>)>,
     /// Screen points covered by one picture pixel.
     points_per_pixel: f64,
     /// Height of the overlay in points, used to flip the y axis.
@@ -109,7 +100,6 @@ impl OverlayWindow {
             cursor,
             layers: HashMap::new(),
             scene: Scene::default(),
-            hud: None,
             points_per_pixel,
             height: frame.size.height,
         })
@@ -189,45 +179,6 @@ impl OverlayWindow {
         self.cursor.set_level(level);
     }
 
-    /// Shows `line` in a pill at the top of the screen, or takes the pill away with `None`.
-    /// The pill is made once and its text changed in place without animation, so the clock
-    /// ticking does not make it blink.
-    pub fn set_hud(&mut self, line: Option<&str>) {
-        let Some(line) = line else {
-            if let Some((pill, _)) = self.hud.take() {
-                pill.removeFromSuperlayer();
-            }
-            return;
-        };
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        let (pill, text_layer) = self.hud.get_or_insert_with(|| {
-            let text_layer = CATextLayer::new();
-            text_layer.setFontSize(HUD_FONT_SIZE);
-            text_layer.setForegroundColor(Some(&cg_color(Color { r: 255, g: 255, b: 255, a: 240 })));
-            text_layer.setContentsScale(self.backing_scale);
-            let pill = CALayer::new();
-            pill.setBackgroundColor(Some(&cg_color(Color { r: 20, g: 20, b: 28, a: 200 })));
-            pill.addSublayer(&text_layer);
-            self.root.addSublayer(&pill);
-            (pill, text_layer)
-        });
-        let string = NSString::from_str(line);
-        let string_object: &AnyObject = &string;
-        // SAFETY: `setString` accepts an NSString or NSAttributedString; this is an NSString.
-        unsafe { text_layer.setString(Some(string_object)) };
-        let text_size = text_layer.preferredFrameSize();
-        let size = CGSize::new(text_size.width + HUD_PADDING * 2.0, text_size.height + HUD_PADDING * 2.0);
-        pill.setCornerRadius(size.height / 2.0);
-        let width = self.root.bounds().size.width;
-        pill.setFrame(CGRect::new(
-            CGPoint::new(((width - size.width) / 2.0).max(0.0), self.height - HUD_TOP - size.height),
-            size,
-        ));
-        text_layer.setFrame(CGRect::new(CGPoint::new(HUD_PADDING, HUD_PADDING), text_size));
-        CATransaction::commit();
-    }
-
     /// Shows how much of a task is done around the agent cursor; `None` takes it away.
     pub fn set_cursor_progress(&mut self, done: Option<f64>) {
         self.cursor.set_progress(done);
@@ -261,46 +212,12 @@ impl OverlayWindow {
             }
             None => self.root.bounds(),
         };
-        let scale = self.backing_scale;
-        let width = (bounds.size.width * scale).round() as usize;
-        let height = (bounds.size.height * scale).round() as usize;
-        let color_space = CGColorSpace::new_device_rgb().ok_or("could not create a colour space")?;
-        // SAFETY: a null data pointer asks CoreGraphics to allocate the buffer itself; the sizes
-        // and pixel format describe an ordinary 8-bit RGBA bitmap.
-        let context = unsafe {
-            CGBitmapContextCreate(
-                std::ptr::null_mut(),
-                width,
-                height,
-                8,
-                0,
-                Some(&color_space),
-                CGImageAlphaInfo::PremultipliedLast.0,
-            )
-        }
-        .ok_or("could not create a bitmap")?;
-        CGContext::scale_ctm(Some(&context), scale, scale);
-        CGContext::translate_ctm(Some(&context), -bounds.origin.x, -bounds.origin.y);
-        CGContext::set_rgb_fill_color(Some(&context), 0.16, 0.17, 0.2, 1.0);
-        CGContext::fill_rect(Some(&context), bounds);
         // The presentation copy holds what is on screen at this instant, with every running
         // animation part-way through; the layers themselves hold where things end up.
         // SAFETY: called on the main thread, where the layer tree is used; the copy is only
         // read, and dropped before this function returns.
         let shown = if is_in_motion { unsafe { self.root.presentationLayer() } } else { None };
-        match shown {
-            Some(shown) => shown.renderInContext(&context),
-            None => self.root.renderInContext(&context),
-        }
-        let image = CGBitmapContextCreateImage(Some(&context)).ok_or("could not read the bitmap")?;
-        let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
-        // SAFETY: PNG takes no properties, so an empty dictionary is valid.
-        let data = unsafe {
-            bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
-        }
-        .ok_or("could not encode the PNG")?;
-        std::fs::write(path, data.to_vec())
-            .map_err(|error| format!("could not write {}: {error}", path.display()))
+        write_png(path, shown.as_deref().unwrap_or(&self.root), bounds, self.backing_scale)
     }
 
     /// Converts picture pixels (origin top-left) to overlay points (origin bottom-left).
@@ -432,6 +349,45 @@ impl Drop for OverlayWindow {
         // AppKit keeps a window that is on screen alive until it is closed.
         self.window.close();
     }
+}
+
+/// Draws the part of `layer` inside `bounds` to a PNG file, `scale` pixels a point, on a dark
+/// background.
+///
+/// # Errors
+/// Returns a description of the step that failed.
+pub(crate) fn write_png(path: &Path, layer: &CALayer, bounds: CGRect, scale: CGFloat) -> Result<(), String> {
+    let width = (bounds.size.width * scale).round() as usize;
+    let height = (bounds.size.height * scale).round() as usize;
+    let color_space = CGColorSpace::new_device_rgb().ok_or("could not create a colour space")?;
+    // SAFETY: a null data pointer asks CoreGraphics to allocate the buffer itself; the sizes
+    // and pixel format describe an ordinary 8-bit RGBA bitmap.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            width,
+            height,
+            8,
+            0,
+            Some(&color_space),
+            CGImageAlphaInfo::PremultipliedLast.0,
+        )
+    }
+    .ok_or("could not create a bitmap")?;
+    CGContext::scale_ctm(Some(&context), scale, scale);
+    CGContext::translate_ctm(Some(&context), -bounds.origin.x, -bounds.origin.y);
+    CGContext::set_rgb_fill_color(Some(&context), 0.16, 0.17, 0.2, 1.0);
+    CGContext::fill_rect(Some(&context), bounds);
+    layer.renderInContext(&context);
+    let image = CGBitmapContextCreateImage(Some(&context)).ok_or("could not read the bitmap")?;
+    let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
+    // SAFETY: PNG takes no properties, so an empty dictionary is valid.
+    let data = unsafe {
+        bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+    }
+    .ok_or("could not encode the PNG")?;
+    std::fs::write(path, data.to_vec())
+        .map_err(|error| format!("could not write {}: {error}", path.display()))
 }
 
 fn cg_color(color: Color) -> CFRetained<CGColor> {

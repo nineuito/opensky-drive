@@ -173,7 +173,14 @@ const MAX_WORDS: usize = 6;
 
 /// The task command a transcript is, if it is one.
 pub fn task_word(transcript: &str) -> Option<TaskWord> {
-    let lowered = transcript.to_lowercase();
+    let phrase = bare_phrase(transcript)?;
+    PHRASES.iter().find(|(known, _)| *known == phrase).map(|(_, word)| *word)
+}
+
+/// The words of a transcript without the polite and filler ones, in small letters. `None` when it
+/// is too long to be a command by itself.
+pub fn bare_phrase(transcript: &str) -> Option<String> {
+    let lowered = transcript.to_lowercase().replace(['\u{2019}', '\u{2bc}'], "'");
     let words: Vec<&str> = lowered
         .split(|character: char| !(character.is_alphanumeric() || character == '\''))
         .map(|word| word.trim_matches('\''))
@@ -183,8 +190,7 @@ pub fn task_word(transcript: &str) -> Option<TaskWord> {
         return None;
     }
     let kept: Vec<&str> = words.into_iter().filter(|word| !EXTRA_WORDS.contains(word)).collect();
-    let phrase = kept.join(" ");
-    PHRASES.iter().find(|(known, _)| *known == phrase).map(|(_, word)| *word)
+    Some(kept.join(" "))
 }
 
 #[cfg(test)]

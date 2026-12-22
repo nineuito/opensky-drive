@@ -37,8 +37,8 @@ const NOTHING_TO_SAY: &str = "...";
 enum Item {
     /// The person said or typed it.
     Words { item_id: Option<String>, text: String },
-    /// The app reports it.
-    Note(String),
+    /// The app reports it. With `about`, it explains the words with that id.
+    Note { about: Option<String>, text: String },
 }
 
 /// How a call went.
@@ -159,21 +159,28 @@ impl Conversation {
         self.news.items.push(Item::Words { item_id: None, text });
     }
 
-    /// Takes back words that were heard but not meant for the assistant, if they were not sent.
+    /// Takes back words that were heard but not meant for the assistant, and what the app
+    /// reported about them, if they were not sent.
     pub fn forget(&mut self, item_id: &str) {
-        self.news
-            .items
-            .retain(|item| !matches!(item, Item::Words { item_id: Some(id), .. } if id == item_id));
+        self.news.items.retain(|item| {
+            let (Item::Words { item_id: id, .. } | Item::Note { about: id, .. }) = item;
+            id.as_deref() != Some(item_id)
+        });
     }
 
     /// Adds something the app reports.
     pub fn note(&mut self, text: String) {
-        self.news.items.push(Item::Note(text));
+        self.news.items.push(Item::Note { about: None, text });
+    }
+
+    /// Adds something the app reports about the words with this id.
+    pub fn note_about(&mut self, item_id: String, text: String) {
+        self.news.items.push(Item::Note { about: Some(item_id), text });
     }
 
     /// Adds what became of the last answer, ahead of anything said since.
     pub fn note_on_answer(&mut self, text: String) {
-        self.news.items.insert(0, Item::Note(text));
+        self.news.items.insert(0, Item::Note { about: None, text });
     }
 
     /// Adds a picture of the display the person works on. Only the latest of each display is
@@ -477,7 +484,7 @@ fn user_message(news: &News, others: &[DisplayPicture]) -> Option<BetaMessagePar
     blocks.extend(news.screen.iter().flat_map(|picture| labelled(picture, true)));
     blocks.extend(news.items.iter().filter_map(|item| match item {
         Item::Words { text, .. } => (!text.trim().is_empty()).then(|| text_block(text)),
-        Item::Note(text) => Some(text_block(&note(text))),
+        Item::Note { text, .. } => Some(text_block(&note(text))),
     }));
     (!blocks.is_empty()).then(|| BetaMessageParam::user(blocks))
 }

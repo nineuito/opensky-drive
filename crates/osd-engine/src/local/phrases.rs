@@ -1,7 +1,25 @@
-//! What the person is told when the model cannot answer them.
+//! What the person is told without asking the model.
 
 use super::service::Failure;
 use osd_speech::language::Language;
+
+/// Said as the app closes.
+pub fn goodbye(language: Language) -> &'static str {
+    match language {
+        Language::Ukrainian => "До зв'язку.",
+        Language::Russian => "До связи.",
+        Language::English => "Talk to you later.",
+    }
+}
+
+/// Lets the person hear the voice.
+pub fn sample(language: Language) -> &'static str {
+    match language {
+        Language::Ukrainian => "Привіт! Ось так я говорю.",
+        Language::Russian => "Привет! Вот так я говорю.",
+        Language::English => "Hi! This is how I sound.",
+    }
+}
 
 /// The model declined to answer.
 pub fn declined(language: Language) -> &'static str {

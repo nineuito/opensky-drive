@@ -35,7 +35,6 @@ pub struct DesktopOverlay {
     is_cursor_enabled: bool,
     progress: Option<f64>,
     is_visible_in_recordings: bool,
-    hud: Option<String>,
 }
 
 impl DesktopOverlay {
@@ -52,7 +51,6 @@ impl DesktopOverlay {
             is_cursor_enabled: true,
             progress: None,
             is_visible_in_recordings: false,
-            hud: None,
         })
     }
 
@@ -64,7 +62,6 @@ impl DesktopOverlay {
             self.main.set_points_per_pixel(main.points_per_pixel);
         } else if let Some(window) = self.window_over(main, main.height) {
             self.main = window;
-            self.main.set_hud(self.hud.as_deref());
         }
         let mut before = std::mem::take(&mut self.others);
         for area in areas.iter().filter(|area| area.number != 1) {
@@ -156,12 +153,6 @@ impl DesktopOverlay {
     pub fn set_cursor_enabled(&mut self, is_enabled: bool) {
         self.is_cursor_enabled = is_enabled;
         self.windows().for_each(|(_, window)| window.set_cursor_enabled(is_enabled));
-    }
-
-    /// Shows `line` in a pill at the top of the main display, or takes it away with `None`.
-    pub fn set_hud(&mut self, line: Option<String>) {
-        self.main.set_hud(line.as_deref());
-        self.hud = line;
     }
 
     /// Lets screen recordings and screen sharing see the drawings, or hides them again.

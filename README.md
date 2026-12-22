@@ -11,9 +11,9 @@
 </p>
 
 OpenSky Drive is a voice assistant that shares your Mac. You talk to it, and mix Ukrainian, Russian
-and English as you like. It sees your screens, answers out loud, moves the pointer, types, and
-draws on the screen to point things out. There is no chat window: just your voice, and a small wing
-that shows what it is doing.
+and English as you like. It sees your screens, answers out loud in the language you speak, moves the
+pointer, types, and draws on the screen to point things out. There is no chat window: just your
+voice, and a small bar at the top of the screen that shows what it heard and what it is doing.
 
 It is a fork of **[OpenSkyDrive](https://github.com/OpenSkyDrive/openskydrive)**, an open-source
 assistant for macOS written in Rust. The original streams your microphone to OpenAI's Realtime API
@@ -34,19 +34,30 @@ remembers, and where you can reach it from.
 | | The original | This fork |
 |---|---|---|
 | **Hearing and voice** | In the cloud: the microphone goes to OpenAI | On the Mac, most of it on the Neural Engine. The sound of your microphone stays there |
-| **Languages** | English | Ukrainian, Russian, English, and all three in one sentence |
+| **Languages** | English | Ukrainian, Russian, English, and all three in one sentence. It answers in the one you speak |
+| **Names** | As the cloud hears them | The apps, folders and projects of this Mac are known by their sound, in either alphabet |
+| **On the screen** | A cursor that flies around, and a menu | A bar beside the camera: what it heard, what it does, a button that stops it. The settings have a window |
 | **Who thinks** | OpenAI Realtime, with an API key | Claude with an API key, or GPT as a part of your ChatGPT plan. The original's engine works too |
-| **Changing the model** | Before the start | In the menu, in the middle of a conversation. The new one takes over the task |
+| **Changing the model** | Before the start | In the settings, in the middle of a conversation. The new one takes over the task |
 | **Memory** | One conversation | Months: a journal, sessions and facts in one file on the Mac |
 | **Screens** | The main display | Every display, an iPad over Sidecar included |
 | **Away from the desk** | Nothing | A page on your phone: live screens, written requests, your own taps and typing |
 | **A picture of the screen** | About 150 ms | About 55 ms |
 | **After a rebuild** | macOS asks for its permissions again | A signing identity of your own keeps them |
 
-That is 22,000 more lines of Rust, 89,000 in all, and three new crates:
+That is 27,000 more lines of Rust, 94,000 in all, and three new crates:
 [`osd-speech`](crates/osd-speech), [`osd-memory`](crates/osd-memory) and
-[`osd-remote`](crates/osd-remote). There are 2,484 tests, 332 more than in the original, and none
+[`osd-remote`](crates/osd-remote). There are 2,504 tests, 352 more than in the original, and none
 needs the internet, a permission or a live service. The [changelog](CHANGELOG.md) has every change.
+
+### It stays out of the way
+
+<img src="assets/readme/bar.png" width="100%" alt="The bar in four moments, each hanging from the top edge of the screen with the wing, a microphone, a gear and a cross. It listens. What it heard: 'Open work and start the Aurora project.' What it is doing: step 2 of 3 of a task, typing, with a button that stops it. What it says: 'Aurora is running. I opened it in Safari beside the editor.' Beside them the settings window: the voice, the language of the answers, the model and what it has cost, asking before risky clicks, names it should know, the memory and the phone.">
+
+The bar sits in the menu bar's row of the main display, around the camera, and grows only while
+there is something to tell. A click on the wing lets you write instead of speaking. Beside it are a
+switch for the microphone, the settings, and a cross that closes the app. Saying "end the
+conversation" closes it too. [More about the bar](GUIDE.md#the-bar)
 
 ### It remembers
 
@@ -87,6 +98,9 @@ Claude Haiku 5.5, a synthetic voice and a drawn screen.
 - **Knowing when you are done.** [`turns.rs`](crates/osd-speech/src/turns.rs) waits half a second
   after a sentence that sounds finished, and three times as long after a word like "and" or "але".
   The answer is asked for at the first pause already, so waiting costs you nothing.
+- **Names by their sound.** "Ворк" is the folder `work`, but no letter is the same.
+  [`names.rs`](crates/osd-speech/src/names.rs) writes what was said and every name on the Mac down
+  by sound and compares that. Only the names that were heard go to the model, never the list.
 - **A session that does no I/O.** [`session.rs`](crates/osd-engine/src/local/session.rs) gets every
   bit of speech and of a reply, and says what to do about it. So being interrupted in
   mid-sentence, or a person who goes on after a pause, is an ordinary unit test.
@@ -103,7 +117,8 @@ Claude Haiku 5.5, a synthetic voice and a drawn screen.
 
 The hands and eyes are the work of [OpenSkyDrive's contributors][contributors]: the command
 language, clicks and typing as real macOS events, the drawings, long tasks of many steps, the
-teaching board, chess, and the wing.
+teaching board, chess, and the wing. In this fork the wing sits in the bar and says the same there;
+as a cursor that flies to where it acts it can be switched on in the settings.
 
 <img src="assets/readme/wing.svg" width="100%" alt="The wing in six states: it rests, listens with a ring closing in, thinks with a circling dot, looks with a sweeping arc, clicks with a ripple, and speaks with waves leaving its tail.">
 
@@ -151,9 +166,13 @@ The last two are from the original's [full voice demo](assets/demo/openskydrive-
 - "Where do I change the wallpaper?" (it circles the place and tells you)
 - "Zoom in on the top right corner and read me the time."
 - "Перекинь Safari на iPad."
+- "Зроби вікно меншим і постав по центру."
+- "Open work, there is a project called Aurora, and start it in the terminal."
+- "Говори чоловічим голосом."
 - "What does this error mean?"
 - "Remember that invoices go to the folder Taxes."
 - "Stop." (or just start talking over it)
+- "Кінець зв'язку." (it says goodbye and closes)
 
 ## Install
 
@@ -187,8 +206,8 @@ The app itself keeps the original's name: in System Settings and Spotlight it is
 
 **The first start takes longer.** It fetches the models that hear and speak (772 MB, once, each
 file compared with its checksum), and macOS prepares them for this Mac, which takes a minute or
-two and happens again only after an update of macOS. A line at the top of the screen shows how far
-it is, and your phone can give it work meanwhile. Later starts take about a second.
+two and happens again only after an update of macOS. The bar shows how far it is, and takes what
+you write meanwhile. Later starts take about a second.
 
 `target/OpenSkyDrive.app` opens from Finder and Spotlight too, with the same `.env`. A copy in
 Applications does not see that file: it asks for a Claude key once and keeps it in your Mac's
@@ -199,8 +218,8 @@ else with the first code-signing identity in your keychain. Without either it us
 signature, which works, but macOS then asks for the permissions again after every rebuild. Set
 `OSD_SIGN_IDENTITY` to choose an identity.
 
-[GUIDE.md](GUIDE.md) goes on from here: the menu, the options, the phone, the command language, and
-what to do when something does not work.
+[GUIDE.md](GUIDE.md) goes on from here: the bar, the settings, the options, the phone, the command
+language, and what to do when something does not work.
 
 ## Safety
 
@@ -211,8 +230,10 @@ what to do when something does not work.
   and button is released.
 - Commands are refused while a password manager, Keychain Access or a system password prompt is in
   front, and those apps' windows are left out of every picture.
-- **Ask Before Risky Clicks** in the menu makes a click that pays, buys, sends or deletes wait until
-  you allow it. It is off at first.
+- **Ask before clicks that pay, buy, send or delete** in the settings makes them wait until you
+  allow them. It is off at first.
+- It cannot click or type in its own windows: its settings are changed by you, or by asking it for
+  another voice or language.
 - What you say, as text, and pictures of your screens go to the company whose model answers,
   Anthropic or OpenAI, while a session runs. The sound of your microphone goes nowhere, unless you
   choose the original's engine.
@@ -246,7 +267,7 @@ Next:
 | `crates/osd-input` | Carries out input commands as macOS events; watches for your own key presses | extended |
 | `crates/osd-capture` | Screen pictures through ScreenCaptureKit | extended |
 | `crates/osd-inspect` | The frontmost app's accessibility tree as text | extended |
-| `crates/osd-overlay` | The drawings and the wing | extended |
+| `crates/osd-overlay` | The bar, the wing and the drawings | extended |
 | `crates/osd-audio` | Microphone and speaker, with echo cancellation | |
 | `crates/osd-board`, `crates/osd-chess`, `crates/osd-mcp` | The teaching board, chess, and apps added through MCP | |
 | `packaging/`, `scripts/` | App bundle metadata, build and launch scripts | extended |

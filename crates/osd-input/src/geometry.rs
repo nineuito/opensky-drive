@@ -69,6 +69,21 @@ pub fn owners_under(point: ScreenPoint, windows: &[WindowOnScreen], own_process:
     owners
 }
 
+/// The highest level of a window with controls: that of a dialog.
+const DIALOG_LAYER: i32 = 8;
+
+/// Whether a click at `point` would land in a window or a dialog of `process`. What it draws
+/// over the screen on a higher level does not count. `windows` lists every window on screen from
+/// front to back.
+pub fn is_window_of_under(process: i32, point: ScreenPoint, windows: &[WindowOnScreen]) -> bool {
+    windows
+        .iter()
+        .find(|window| {
+            (0..=DIALOG_LAYER).contains(&window.layer) && window.is_visible && window.contains(point)
+        })
+        .is_some_and(|window| window.process_id == process)
+}
+
 /// The front window of a process: the first of its ordinary ones that can be seen. `windows`
 /// lists every window on screen from front to back.
 pub fn front_window_of(process_id: i32, windows: &[WindowOnScreen]) -> Option<&WindowOnScreen> {
@@ -358,6 +373,17 @@ mod tests {
     fn the_own_process_never_ends_the_search_even_on_an_ordinary_layer() {
         let windows = [window(OWN, 0, 0.0, 0.0, 800.0, 600.0), window(10, 0, 0.0, 0.0, 800.0, 600.0)];
         assert_eq!(owners_under(ScreenPoint { x: 5.0, y: 5.0 }, &windows, OWN), [10]);
+    }
+
+    #[test]
+    fn a_window_of_a_process_is_under_a_point_unless_another_one_covers_it() {
+        let point = ScreenPoint { x: 5.0, y: 5.0 };
+        let own = |layer| window(OWN, layer, 0.0, 0.0, 800.0, 600.0);
+        let other = window(10, 0, 0.0, 0.0, 800.0, 600.0);
+        assert!(is_window_of_under(OWN, point, &[own(1000), own(0), other]));
+        assert!(is_window_of_under(OWN, point, &[own(DIALOG_LAYER), other]));
+        assert!(!is_window_of_under(OWN, point, &[own(1000), other, own(0)]));
+        assert!(!is_window_of_under(OWN, ScreenPoint { x: 900.0, y: 5.0 }, &[own(0)]));
     }
 
     fn geometry() -> PictureGeometry {

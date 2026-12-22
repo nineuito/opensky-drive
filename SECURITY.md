@@ -12,6 +12,9 @@ OpenAI for a model of your ChatGPT plan:
   leaves it,
 - pictures of your displays, with each request of yours and after each batch of actions,
 - the text of the front window when the model asks for it (`read`, `inspect`) or plans a lesson,
+- names and places on your Mac: which app, folder or name from the settings something you said sounds
+  like, never the whole list; and, when the model looks for a file (`find_files`), the paths that
+  were found or what is in the folder it asked about. What is in the files is not sent,
 - from the memory: the facts and what was done in this session, at the start of each
   conversation; what the model looks up in the journal; and, in quiet minutes after you used the
   assistant, what is new in the journal, for the model to go through. That includes the titles
@@ -48,6 +51,8 @@ Nothing is sent anywhere else.
   like keys, and what follows a word such as "password" in a request. A password said without such
   a word is not recognised as one. **Memory** in the menu shows what is remembered, stops the
   writing and forgets everything; `--no-memory` starts without it.
+- **Your choices**, such as the voice and the names you wrote down in the settings, in small files in
+  `~/Library/Application Support/OpenSkyDrive` that only your account can read.
 - **Your API key**, in the `.env` file you wrote it into, or in the keychain.
 - **Your sign-in to ChatGPT**, if you use your plan, in
   `~/Library/Application Support/OpenSkyDrive/chatgpt.json`, a file only your account can read. It
@@ -80,13 +85,17 @@ Anything you can do with a mouse and keyboard. The guards that exist:
   is frontmost, and those apps' windows are left out of every picture.
 - Speaking, pressing Escape twice, pressing any key or moving the mouse stops the running
   batch and releases every held key and button.
-- The model has no shell, file or network tool of its own. The one command that starts a
+- The model has no shell or network tool of its own. The only one for files, `find_files`, gives
+  their names and places, not what is in them. The one command that starts a
   program, `open`, only accepts the plain name of an app in the system's or your own
   Applications folders. That still includes Terminal. It also opens web pages, folders and
   documents, but no file that macOS would run or install.
-- **Ask Before Risky Clicks** in the menu makes a click that pays, buys, sends or deletes, and the
-  keys that do the same, wait until you allow it. It is off at first; without it the model is only
-  told to ask you.
+- **Ask before clicks that pay, buy, send or delete** in the settings makes such clicks, and the keys
+  that do the same, wait until you allow them. It is off at first; without it the model is only told
+  to ask you.
+- Commands are refused while a window of the app itself is in front, so the model cannot change that
+  choice or any other. It can only change the voice, the language, written or spoken replies and the
+  lessons, by tools made for that, and close the app.
 - Every result tells the model which app is frontmost, and it is instructed not to type
   until the app it means is in front.
 

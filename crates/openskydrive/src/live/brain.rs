@@ -10,7 +10,8 @@ use crate::{StartOptions, brain_dialog, session_log, setup};
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
 use osd_engine::chatgpt::{PlanModel, SignInError};
-use osd_engine::local::{Asides, Engine, Failure, ServiceConfig};
+use osd_engine::local::{Asides, Engine, Failure, NameNotes, ServiceConfig};
+use osd_engine::manner::SharedManner;
 use osd_engine::protocol::SessionSettings;
 use osd_engine::provider::Provider;
 use osd_engine::realtime::{self, RealtimeConfig, SessionEnd};
@@ -32,8 +33,12 @@ pub enum BrainConfig {
     Local {
         /// The model that should answer.
         chosen: watch::Receiver<ServiceConfig>,
-        /// Instructions, voice and tools.
+        /// Instructions and tools.
         settings: SessionSettings,
+        /// The language and the voice of the replies.
+        manner: SharedManner,
+        /// Explains the names in what the person says.
+        names: NameNotes,
         /// The folder of the models that hear and speak; `None` for a session without sound.
         models: Option<PathBuf>,
     },
@@ -57,9 +62,9 @@ impl Brain {
     /// Returns an error when the service cannot be reached or does not let requests in.
     pub async fn start(config: BrainConfig, reply_mode: SharedReplyMode) -> Result<Self, EngineError> {
         Ok(match config {
-            BrainConfig::Local { chosen, settings, models } => {
-                let engine = Engine::start(chosen, settings, reply_mode, models.as_deref()).await?;
-                Self::Local(Box::new(engine))
+            BrainConfig::Local { chosen, settings, manner, names, models } => {
+                let engine = Engine::start(chosen, settings, reply_mode, manner, names, models.as_deref());
+                Self::Local(Box::new(engine.await?))
             }
             BrainConfig::Realtime(config) => Self::Realtime(config, reply_mode),
         })

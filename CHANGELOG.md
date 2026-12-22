@@ -10,6 +10,30 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **A bar at the top of the main display:** the wing, a switch for the microphone, the settings and a
+  cross that closes the app lie around the camera, no higher than the menu bar. Below them it shows
+  what was heard, what is being done and the words of the reply, the task with its step, and a button
+  that stops it all. A click on the wing opens a field to write in. It can be dragged aside, is in no
+  picture for the model, and lets the assistant's own clicks through. It takes the place of the pill
+  and the captions. `bar-demo` shows it without a session.
+- **A window with the settings:** the voice, with a button to hear it, the language of the answers,
+  spoken or written replies, the model and what it has cost, asking before risky clicks, the cursor,
+  the lessons, names to know, the memory and the phone. It opens from the bar, the menu, by opening
+  the app again and by asking for it. `settings-demo` shows it with made-up choices.
+- **Answers in the language that was spoken:** Ukrainian, Russian or English, changing along with the
+  person, or always the one chosen in the settings. Voice and language can be asked for too, and the
+  assistant speaks of itself as its voice does.
+- **Names by their sound:** what is heard is compared by sound with the names of the Mac's apps and
+  folders and those written down in the settings, so that "ворк" is known to be the folder `work`.
+  The model is told only which names were heard. `names` shows what a phrase is taken for.
+- **Closing it by voice:** "end the conversation", "кінець зв'язку", "конец связи" and the like close
+  the app after a word of goodbye, without asking the model. Other goodbyes are left to the model,
+  which has a tool for it.
+- **`find_files`:** the model finds files and folders by name through Spotlight and by sound, and sees
+  what is in a folder, instead of clicking through Finder. It gets names and places, not contents.
+- **`window center [WIDTHxHEIGHT]` and `window fullscreen [off]`:** a smaller window in the middle of
+  the screen, and the full-screen mode, both in one step. The next command waits until the window
+  has come to rest.
 - **Claude as the model, with hearing and voice on the Mac:** `--model` takes a Claude model, and
   `claude-haiku-5-5` is the default; `gpt-realtime-2.1` works as before. Speech is recognised by
   Parakeet TDT 0.6B v3 while the person speaks, in Ukrainian, Russian, English and mixes of them,
@@ -27,8 +51,8 @@ the version and date.
   `doctor` says who answers and what is missing.
 - **The speech models fetch themselves:** the first start gets them from Hugging Face (772 MB, in
   a fixed version, each file compared with its checksum) and goes on where it was after a broken
-  connection. The pill at the top of the screen shows how far that is and when the Mac is ready to
-  hear, and written requests are answered meanwhile. `doctor` says what is missing.
+  connection. The bar shows how far that is and when the Mac is ready to hear, and written requests
+  are answered meanwhile. `doctor` says what is missing.
 - **Memory across sessions:** a journal on the Mac holds what was asked, answered, opened and in
   front, so "open what we did in the first hour" works ten hours later. In quiet minutes the model
   goes through what is new, keeps a line for each thing that was done and at most 40 lasting facts,
@@ -52,12 +76,12 @@ the version and date.
 - **Lessons on the board:** an `explain` tool plans a short lesson (outline, 2 to 7 steps, common mistakes, check questions) with the fast text model and teaches it step by step on the board; the model says each step's line and calls `board` `next` for the next one. The board opens with a thinking mark at once; the lesson planner's answer is streamed, so step 1 is drawn as soon as it is written while the rest arrives. It reads what is on the screen first: the front window, and on a YouTube video its title, time and the transcript if its panel is open, plus the text on the frame (Vision). It pauses the video with `k` and plays it again when the board closes with `resume_video: true`. A large or full-screen video gets a board over the whole screen with the paused frame pinned in its corner. `--lesson-model` and `--lesson-effort` pick the planner (empty model turns lessons off). On 10 concepts, step 1 was on the board in 1.3 s (p50, 2.4 s p90) after the planner was asked, and every planned block drew; `cargo run -p osd-board --example lesson_eval` measures it.
 - **Point, zoom in, quiz and save on the board:** `board` `point` says what the mouse pointer is on (step, diagram node, list point, formula or code) and circles it in chalk, so "what does this mean?" works; `explain` with `about` opens a closer-look board titled "Lesson › Part" over the lesson (up to 3 deep) and `board` `up` brings the lesson back as it was; during a lesson `back` steps the lesson back so `next` redraws it and `again` repeats the current line; `board` `quiz` asks the lesson's check questions one at a time and shows each short answer with `answer_shown: true`; `board` `save` writes `notes.md` (steps, diagrams, formulas, code, mistakes, questions with answers) and `board.pdf` of the whole board into `~/Documents/OpenSkyDrive Notes/<date> <title>/`. Offline, every node of six kinds of diagram was found by its centre (25 of 25); `cargo run -p osd-board --example board_eval -- --t3` checks it.
 - **Tutor mode and marking the frame:** a "Tutor" submenu in the menu bar sets how readily the model teaches on the board: Off (no `explain`; the board only when asked for), Offer (the default: one short offer to break a technical question down, `explain` only if accepted) or Always (`explain` at once). The choice is kept between launches, the model changes it when asked ("always explain on the board") through a `tutor_mode` tool, and a change applies to the running session at once. `board` `frame` shows the paused video frame (or the video or window in front) large as a step, from the app's own capture, and draws the model's chalk marks on it stroke by stroke: arrows, circles, boxes, underlines and short labels, at most 12 a call, placed from 0 to 1 across and down the frame and checked before they reach the page; a second `frame` draws onto the same frame. The result lists the text read on the frame with each line's box in the same units, so the model can point at a word. Offline, six marks of each kind all drew and the first stroke showed in 3 ms (median); `cargo run -p osd-board --example board_eval -- --t4 --frame JPEG` checks it.
-- **Spoken or written replies:** "Speak Replies" in the menu bar switches between spoken replies and written ones shown on the screen for a few seconds; the choice is kept between launches, and the model switches it when asked ("answer in text"). Replies are asked to be one short sentence or none, and each reply is capped at 2048 output tokens so a rambling one stops. `--no-audio` sessions always reply in text.
+- **Spoken or written replies:** "Speak Replies" in the menu bar switches between spoken replies and written ones shown in the bar; the choice is kept between launches, and the model switches it when asked ("answer in text"). Replies are asked to be one short sentence or none, and each reply is capped at 2048 output tokens so a rambling one stops. `--no-audio` sessions always reply in text.
 - **Chess with Stockfish:** a `chess_move` tool gives the model the best move from a local Stockfish (`brew install stockfish`, found at first use) and, with `play: true`, finds the board on the screen, plays the move, reads the opponent's reply off the board and plays on by itself until the game ends or something needs the model; the tool keeps the game, so the model never types the move list, and `speed: "bullet"` thinks less. Against the lichess computer it won in 12 moves with one model call, about 0.5 s of ours per move. The game is rebuilt from the moves the model read, so a misread move list is named before the engine is asked. Without Stockfish the model chooses moves itself. Only for games against a computer, puzzles and reviews, never against a person. `--no-chess-engine` turns it off, and `--chess-engine-everywhere` also lets it help, for one session, against a person who knows and agreed (never rated or tournament games, or strangers); chess sites still forbid engine help against people, so use it at your own risk; `cargo run -p osd-chess --example chess_eval` measures it.
-- **Cost so far:** the menu shows an estimate of what the API use has cost since the app
-  started, from the tokens each reply, transcription and lookup reports and OpenAI's list
-  prices, with the month the prices were checked ("prices of 2026-12"). Use it cannot
-  price is left out and marked with a `+`. (#105)
+- **Cost so far:** the menu and the settings show an estimate of what the API use has cost since the
+  app started, and the session's log has it for each request. It comes from the tokens that each
+  reply, transcription and lookup reports and the list prices of the service, with the month they
+  were checked ("prices of 2026-12"). Use it cannot price is left out and marked with a `+`. (#105)
 - Added apps through MCP (opt-in): `start --mcp-config FILE` starts the MCP servers a JSON file names, such as a Playwright browser that runs on its own, and offers the model only the tools the file lists. A call whose words read as risky, or to a tool the file marks `ask_first`, waits for a click on the confirmation chip. What a tool returns is marked as content, never instructions. Example: `examples/mcp-playwright.json`.
 - **Approval before risky steps:** a click on a control that pays, buys, orders, enrolls,
   subscribes, sends, deletes, transfers or donates, and the send and delete key
@@ -91,7 +115,7 @@ the version and date.
   new session is handed the task card (goal, steps and notes) with the recent
   conversation, then the screen, and is told to carry on from the current step, or to
   wait if the task is paused.
-- **Task display:** while a long task is open, a pill at the top of the screen and the
+- **Task display:** while a long task is open, the bar at the top of the screen and the
   first line of the menu show its goal, the step it is on, how long it has run and how to
   stop it (`Paused · … · say "continue"` while paused), and the ring around the cursor
   fills as steps are done.
@@ -113,6 +137,10 @@ the version and date.
   come in time stops the rest of the chain.
 
 ### Changed
+- **The assistant's own cursor is off at first:** the bar says what it is doing. **Show the
+  assistant's own cursor** in the settings, or **Show Cursor** in the menu, brings it back.
+- **Less waiting when it is interrupted:** a request spoken over what the assistant says or does is
+  taken up half a second sooner.
 - **Less waiting between steps:** a picture of the screen takes about 55 ms instead of 150, and the
   app looks sooner and more often at whether the screen has come to rest, and goes on as soon as an
   opened app shows a window.
@@ -145,6 +173,9 @@ the version and date.
   its list (27.2 calls Accessibility "Device Control and Data Access"), and goes on by itself once
   it is on. **Check Again** says when it is still off and opens the right list. Before, the dialog
   sent people to a list that is not there, and a running app never saw that it was allowed.
+- **A file or folder opened over a browser:** `open /PATH` took the browser that was in front for the
+  app that shows the file, so the lines after it could land in the browser. It now waits for the
+  file's own app.
 - **Opened from Finder,** an app in the `target` folder reads the same `.env` as `scripts/osd`. When
   the key in it is refused, one pasted into the app is used.
 - **Audio:** a speaker that reports a rate of 0 no longer loses queued speech, the
@@ -168,6 +199,7 @@ the version and date.
 **The wake word says why it cannot hear:** with Dictation turned off, macOS refuses every recognition. The session now ends with a message saying to turn Dictation on (or, with `--talk-key`, carries on with the talk key only) instead of retrying silently, and a recogniser that keeps failing is retried less and less often, with the reason in the session log (#82).
 
 ### Security
+- The assistant cannot click, type or arrange windows in its own app: its settings are the person's.
 - The files with settings and choices can be read only by the person's own account.
 - **API keys stay out of the session log** when the service reports an error in the middle
   of a session (#51, thanks @GDemay).

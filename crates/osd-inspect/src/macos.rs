@@ -465,6 +465,19 @@ pub fn front_window_frame() -> Result<Frame, InspectError> {
         .ok_or(InspectError::NoWindow)
 }
 
+/// Whether the frontmost app's focused window has the whole screen, with the menu bar and the Dock
+/// gone.
+///
+/// # Errors
+/// Returns an error when Accessibility permission is missing or no app or window is in front.
+pub fn is_front_window_full_screen() -> Result<bool, InspectError> {
+    let (_, application) = frontmost_application()?;
+    attribute(&application, "AXFocusedWindow")
+        .and_then(|value| value.downcast::<AXUIElement>().ok())
+        .map(|window| is_full_screen(&window))
+        .ok_or(InspectError::NoWindow)
+}
+
 /// The document of the frontmost app's focused window (a file, or in a browser the page's
 /// address), which stays the same while the window's title changes as it is edited.
 ///
@@ -868,6 +881,7 @@ pub fn change_frontmost_window(change: WindowChange) -> Result<(), InspectError>
         .ok_or(InspectError::NoWindow)?;
     match change {
         WindowChange::Place(frame) => {
+            turn_full_screen(&window, false)?;
             let origin = CGPoint { x: frame.x, y: frame.y };
             let size = CGSize { width: frame.width, height: frame.height };
             // The position goes first and last: a window too large for where it stands is
@@ -875,7 +889,9 @@ pub fn change_frontmost_window(change: WindowChange) -> Result<(), InspectError>
             let is_done = set_point(&window, origin) && set_size(&window, size) && set_point(&window, origin);
             is_done.then_some(()).ok_or(InspectError::WindowRefused("be moved"))
         }
+        WindowChange::FullScreen(is_on) => turn_full_screen(&window, is_on),
         WindowChange::Minimize => {
+            turn_full_screen(&window, false)?;
             let name = CFString::from_str("AXMinimized");
             // SAFETY: a valid element, attribute name and CoreFoundation boolean.
             let status = unsafe { window.set_attribute_value(&name, CFBoolean::new(true)) };
@@ -889,6 +905,49 @@ pub fn change_frontmost_window(change: WindowChange) -> Result<(), InspectError>
             let status = unsafe { button.perform_action(&CFString::from_str("AXPress")) };
             (status == AXError::Success).then_some(()).ok_or(InspectError::WindowRefused("be closed"))
         }
+    }
+}
+
+/// How long a window may take to go into the full-screen mode or out of it, and the least time that
+/// takes: the window says that it is there while the system still slides the screen.
+const SLIDE_WAIT: Duration = Duration::from_secs(3);
+const SLIDE_TIME: Duration = Duration::from_millis(700);
+/// How often it is looked whether it is there.
+const SLIDE_POLL: Duration = Duration::from_millis(100);
+
+fn is_full_screen(window: &AXUIElement) -> bool {
+    attribute(window, "AXFullScreen")
+        .and_then(|value| value.downcast::<CFBoolean>().ok())
+        .is_some_and(|value| value.as_bool())
+}
+
+/// Has the window go into the full-screen mode or leave it, unless it has, and waits until it
+/// stands still. In that mode it can be neither moved nor resized.
+fn turn_full_screen(window: &AXUIElement, is_on: bool) -> Result<(), InspectError> {
+    if is_full_screen(window) == is_on {
+        return Ok(());
+    }
+    let refused =
+        InspectError::WindowRefused(if is_on { "go full screen" } else { "leave the full-screen mode" });
+    let name = CFString::from_str("AXFullScreen");
+    // SAFETY: a valid element, attribute name and CoreFoundation boolean.
+    let status = unsafe { window.set_attribute_value(&name, CFBoolean::new(is_on)) };
+    if status != AXError::Success {
+        return Err(refused);
+    }
+    let started = Instant::now();
+    let mut before = None;
+    loop {
+        std::thread::sleep(SLIDE_POLL);
+        let now = frame(window);
+        let is_there = is_full_screen(window) == is_on && now.is_some() && now == before;
+        if is_there && started.elapsed() >= SLIDE_TIME {
+            return Ok(());
+        }
+        if started.elapsed() >= SLIDE_WAIT {
+            return Err(refused);
+        }
+        before = now;
     }
 }
 

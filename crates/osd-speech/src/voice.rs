@@ -8,12 +8,14 @@ use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 use serde::Deserialize;
 use std::f32::consts::TAU;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Samples per second of the speech.
 pub const SAMPLE_RATE: usize = 44_100;
 /// The voice used unless another is chosen.
 pub const STANDARD_STYLE: &str = "F1";
+/// Every voice there is: women's voices begin with an F, men's with an M.
+pub const STYLES: [&str; 10] = ["F1", "F2", "F3", "F4", "F5", "M1", "M2", "M3", "M4", "M5"];
 
 /// Letters the model reads at once, language marks included.
 const LETTERS: usize = 128;
@@ -45,28 +47,55 @@ pub struct Voice {
     /// The model's number for each letter, by its place in Unicode; negative for a letter it
     /// does not know.
     letters: Vec<i32>,
-    style: Tensor,
-    pace_style: Tensor,
+    folder: PathBuf,
+    style: Style,
+}
+
+/// How the voice sounds.
+struct Style {
+    name: String,
+    sound: Tensor,
+    pace: Tensor,
+}
+
+impl Style {
+    fn read(folder: &Path, name: &str) -> Result<Self, SpeechError> {
+        let file: StyleFile = read_json(&folder.join("voice_styles").join(format!("{name}.json")))?;
+        Ok(Self {
+            name: name.to_owned(),
+            sound: file.style_ttl.tensor(&STYLE_SHAPE)?,
+            pace: file.style_dp.tensor(&PACE_SHAPE)?,
+        })
+    }
 }
 
 impl Voice {
-    /// Loads the voice from its folder, speaking in one of its styles, `F1` to `F5` or `M1` to
-    /// `M5`.
+    /// Loads the voice from its folder, speaking in one of its [`STYLES`].
     ///
     /// # Errors
     /// Returns an error when a file is missing or Core ML refuses a model.
     pub fn load(folder: &Path, style: &str) -> Result<Self, SpeechError> {
         let painter = folder.join("VectorEstimatorVariants").join("VectorEstimator_v2_L128_int8.mlmodelc");
-        let style: StyleFile = read_json(&folder.join("voice_styles").join(format!("{style}.json")))?;
         Ok(Self {
             pace: Model::load(&folder.join("DurationPredictor_v2.mlmodelc"), Units::Cpu)?,
             reader: Model::load(&folder.join("TextEncoder_v2.mlmodelc"), Units::NeuralEngine)?,
             painter: Model::load(&painter, Units::NeuralEngine)?,
             vocoder: Model::load(&folder.join("Vocoder.mlmodelc"), Units::NeuralEngine)?,
             letters: read_json(&folder.join("unicode_indexer.json"))?,
-            style: style.style_ttl.tensor(&STYLE_SHAPE)?,
-            pace_style: style.style_dp.tensor(&PACE_SHAPE)?,
+            folder: folder.to_owned(),
+            style: Style::read(folder, style)?,
         })
+    }
+
+    /// Goes on in another style, unless it is the one it speaks in.
+    ///
+    /// # Errors
+    /// Returns an error when there is no such style; the voice then stays as it was.
+    pub fn change_style(&mut self, name: &str) -> Result<(), SpeechError> {
+        if name != self.style.name {
+            self.style = Style::read(&self.folder, name)?;
+        }
+        Ok(())
     }
 
     /// Says one of the [`pieces`](crate::pieces::pieces) of a text. Returns samples from -1 to 1 at [`SAMPLE_RATE`],
@@ -110,7 +139,7 @@ impl Voice {
 
         let paced = self.pace.run(&Inputs::new(&[
             ("text_ids", &text),
-            ("style_dp", &self.pace_style),
+            ("style_dp", &self.style.pace),
             ("text_mask", &text_mask),
         ])?)?;
         let samples = (paced.tensor("duration")?.first_float() / SPEED * SAMPLE_RATE as f32) as usize;
@@ -119,7 +148,7 @@ impl Voice {
 
         let read = self.reader.run(&Inputs::new(&[
             ("text_ids", &text),
-            ("style_ttl", &self.style),
+            ("style_ttl", &self.style.sound),
             ("text_mask", &text_mask),
         ])?)?;
         let meaning = read.tensor("text_emb")?;
@@ -136,7 +165,7 @@ impl Voice {
             let painted = self.painter.run(&Inputs::new(&[
                 ("noisy_latent", &picture),
                 ("text_emb", &meaning),
-                ("style_ttl", &self.style),
+                ("style_ttl", &self.style.sound),
                 ("latent_mask", &mask),
                 ("text_mask", &text_mask),
                 ("current_step", &pass),

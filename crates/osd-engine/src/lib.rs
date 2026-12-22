@@ -14,6 +14,7 @@ pub mod key_check;
 pub mod line_stream;
 pub mod local;
 pub mod locate;
+pub mod manner;
 pub mod protocol;
 pub mod provider;
 pub mod realtime;
@@ -101,6 +102,9 @@ pub enum EngineInput {
     Context(String),
     /// Stop whatever the model is currently saying or doing.
     Cancel,
+    /// As [`EngineInput::Cancel`], for words said over the assistant. A reply to them that is on
+    /// its way already stays, and waits for [`EngineInput::Reply`].
+    Yield,
     /// The person said something: ask the model to reply, also right after a
     /// [`EngineInput::Cancel`].
     Reply,
@@ -113,6 +117,9 @@ pub enum EngineInput {
     /// with a reply asked for that survives the cancel of the reply it stopped: the
     /// person's own command is what it answers.
     Announce(String),
+    /// Say this to the person, word for word, in place of whatever is going on. The model is not
+    /// asked.
+    Say(String),
     /// Words the person said, given as text because they were heard before the microphone
     /// went to the model. No reply is requested: that comes when they stop speaking.
     Words(String),
@@ -155,6 +162,8 @@ pub enum EngineEvent {
     Audio(Vec<i16>),
     /// A piece of what the model is saying, as text.
     AssistantText(String),
+    /// What the person said up to a pause, while they may still go on.
+    Hearing(String),
     /// What the person said, as text.
     UserText {
         /// The conversation item the words belong to.

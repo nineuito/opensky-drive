@@ -8,6 +8,7 @@ pub mod files;
 pub mod language;
 #[cfg(target_os = "macos")]
 pub mod listener;
+pub mod names;
 #[cfg(target_os = "macos")]
 pub mod parakeet;
 pub mod pieces;

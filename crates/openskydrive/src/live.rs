@@ -9,6 +9,7 @@
 //! earlier turn is never executed.
 
 mod adviser;
+mod bar_words;
 mod brain;
 mod memory;
 mod phone;
@@ -20,32 +21,44 @@ mod wake_listener;
 
 use crate::StartOptions;
 use crate::accounts::Accounts;
+use crate::app_events;
+use crate::bar_setting;
 use crate::batch::{self, CallLog};
 use crate::brains::Kind;
 use crate::calculator;
 use crate::displays::Displays;
 use crate::doctor::{MicrophoneAccess, microphone_access};
+use crate::farewell;
+use crate::file_search;
 use crate::gate;
+use crate::manner_setting;
 use crate::memory_dialog;
+use crate::names::{self, KnownNames};
+use crate::names_setting;
 use crate::phone_dialog;
 use crate::reply_setting;
 use crate::runner::{self, IS_SHUTTING_DOWN, SharedExecutor, lock};
 use crate::session_lock;
 use crate::session_log;
+use crate::settings_tool::{self, Request};
+use crate::settings_window;
 use crate::switches::{self, Switch};
 use crate::task_words;
 use crate::tutor_setting;
 use crate::waiting;
 use adviser::Adviser;
 use anyhow::Context;
+use bar_words::BarWords;
 use brain::{Brain, BrainConfig, Brains, Slot};
 use memory::{Keeper, Memory};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use osd_capture::{Frame, SettleRule, Settler};
 use osd_command::{AimedAction, Command, MoveTarget, Point, parse_line, parse_line_on};
-use osd_engine::local::Failure;
+use osd_engine::local::phrases::{self, goodbye};
+use osd_engine::local::{Failure, Language, NameNotes};
 use osd_engine::locate::LocateClient;
+use osd_engine::manner::SharedManner;
 use osd_engine::protocol::SessionSettings;
 use osd_engine::provider::Provider;
 use osd_engine::realtime::{ApiKey, RealtimeConfig, SessionEnd};
@@ -56,8 +69,9 @@ use osd_engine::{EngineError, EngineEvent, EngineInput, Preparation, SAMPLE_RATE
 use osd_input::macos::{CgSink, monitor_keys};
 use osd_input::{Executor, ExecutorConfig, PersonKey};
 use osd_memory::Event;
-use osd_overlay::cursor::Signals as MoodSignals;
-use osd_overlay::{Mood, OverlayHandle};
+use osd_overlay::bar::{Line, Shown, TaskLine};
+use osd_overlay::cursor::{Signals as MoodSignals, progress_fraction};
+use osd_overlay::{BarActions, Mood, OverlayHandle};
 use osd_remote::{Hub, Speaker, State};
 use phone::{Phone, PhoneDesk};
 use sight::{Look, NewPictures, Sight};
@@ -117,6 +131,12 @@ const WORDS_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a look at the running task is put off while the person speaks or the model is
 /// busy.
 const TASK_RETRY: Duration = Duration::from_secs(5);
+/// The longest wait for goodbye to be said before the app closes without it.
+const GOODBYE_WAIT: Duration = Duration::from_secs(6);
+/// How long a written goodbye can be read.
+const GOODBYE_READING: Duration = Duration::from_secs(1);
+/// What the model is told when it wants to close the app for somebody who is not at the Mac.
+const NOT_FROM_PHONE: &str = "Not done: they use the Mac from their phone, and closing the app would cut them off. Tell them that it can be closed at the Mac.";
 /// What the model is told when the person stopped the task by word or from the menu.
 const STOPPED: &str =
     "The person stopped the task. Confirm it in two or three words, and do nothing more for it.";
@@ -207,6 +227,10 @@ enum Signal {
     TaskCheck,
     /// The person wrote this on their phone.
     Asked(String),
+    /// The person wrote this in the bar.
+    Written(String),
+    /// The person began to write in the bar, or gave it up.
+    Writing(bool),
     /// The person is about to use the mouse or keyboard from their phone, which waits until
     /// this is answered: the assistant has let go of them then.
     PhoneActs(mpsc::Sender<()>),
@@ -219,6 +243,8 @@ enum Signal {
     /// Something the session cannot go on without failed: stop everything, let go of
     /// every key and button, and end with this reason.
     Failed(String),
+    /// The person wants the app closed, and has had time to hear goodbye.
+    Leave,
 }
 
 /// State shared between the conductor and the worker.
@@ -241,6 +267,12 @@ struct Shared {
     is_watch_queued: AtomicBool,
     /// True while the assistant is paused because of a sound: no new command may start.
     is_held: AtomicBool,
+    /// True while the person turned the microphone off.
+    is_muted: AtomicBool,
+    /// True while the field of the bar is open and has the keyboard.
+    is_writing: AtomicBool,
+    /// What the bar says.
+    bar: Mutex<BarWords>,
     /// True from the moment a reply is known to be coming until it starts.
     is_reply_expected: AtomicBool,
     /// True while the model is producing a reply. Kept for the cursor.
@@ -264,14 +296,16 @@ struct Shared {
     started: Instant,
     /// True while the menu-bar menu is open.
     is_menu_open: AtomicBool,
-    /// When the menu last opened or closed, in milliseconds of session time plus one; zero
-    /// when it never has.
+    /// When the menu last opened or closed, or the bar was clicked, in milliseconds of session
+    /// time plus one; zero when that never happened.
     menu_seen: AtomicU64,
     /// Whether replies are spoken or written. Each reply request reads it.
     reply_mode: SharedReplyMode,
     /// The same, as the menu or the model last set it. Read on the phone, replies are written
     /// whatever it says.
     chosen_reply_mode: SharedReplyMode,
+    /// The language and the voice of the replies.
+    manner: SharedManner,
     /// How readily the model teaches on the board, as the menu or the model last set it.
     tutor_mode: SharedTutorMode,
     /// Whether a click that pays, buys, sends or deletes waits for the person to allow it, as
@@ -320,15 +354,54 @@ impl Shared {
         }
     }
 
+    /// Has the bar say `line` from now on.
+    fn tell_bar(&self, line: Line) {
+        let now = self.now();
+        self.bar().tell(line, now);
+    }
+
+    fn bar(&self) -> MutexGuard<'_, BarWords> {
+        self.bar.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// True while the assistant answers or does something.
+    fn is_busy(&self) -> bool {
+        [&self.is_executing, &self.is_replying, &self.is_reply_expected]
+            .iter()
+            .any(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    /// What the bar shows now. `is_speaking` tells whether the voice is heard.
+    fn shown_in_bar(&self, is_speaking: bool) -> Shown {
+        let is_busy = is_speaking || self.is_busy();
+        let hud = self.hud();
+        let line = self.bar().shown(self.now(), is_busy);
+        Shown {
+            task: hud.map(|hud| TaskLine {
+                text: hud.line,
+                done: hud.progress.and_then(|(done, total)| progress_fraction(done, total)),
+            }),
+            line,
+            can_stop: is_busy || self.task().is_running(),
+            // Used from the phone, the Mac hears nothing either.
+            is_muted: self.is_muted.load(Ordering::SeqCst) || self.is_on_phone.load(Ordering::SeqCst),
+        }
+    }
+
     /// Records that the menu-bar menu opened or closed.
     fn on_menu_shown(&self, is_open: bool) {
         self.is_menu_open.store(is_open, Ordering::SeqCst);
+        self.note_own_click();
+    }
+
+    /// Records a click on the app's own menu or bar.
+    fn note_own_click(&self) {
         let millis = u64::try_from(self.now().as_millis()).unwrap_or(u64::MAX - 1);
         self.menu_seen.store(millis + 1, Ordering::SeqCst);
     }
 
-    /// True when a click at session time `at` was on the menu-bar menu: it is open, or it
-    /// opened or closed just around then.
+    /// True when a click at session time `at` was on the menu-bar menu or the bar: the menu is
+    /// open, or it opened or closed, or the bar was clicked, just around then.
     fn is_menu_click(&self, at: Duration) -> bool {
         if self.is_menu_open.load(Ordering::SeqCst) {
             return true;
@@ -532,7 +605,8 @@ pub fn run(options: StartOptions, accounts: Arc<Accounts>) -> anyhow::Result<()>
         // Safe for the model's pictures: the capturer leaves this app's windows out.
         overlay.set_visible_in_recordings(true);
     }
-    overlay.set_cursor_enabled(!options.no_cursor);
+    let is_cursor_shown = !options.no_cursor && switches::CURSOR.load();
+    overlay.set_cursor_enabled(is_cursor_shown);
     // Its page loads now, so the first `open` draws at once.
     let board = osd_board::install(mtm, osd_board::Placement::Screen);
     if board.is_none() {
@@ -558,6 +632,9 @@ pub fn run(options: StartOptions, accounts: Arc<Accounts>) -> anyhow::Result<()>
         is_chess_stopped: AtomicBool::new(false),
         is_watch_queued: AtomicBool::new(false),
         is_held: AtomicBool::new(false),
+        is_muted: AtomicBool::new(false),
+        is_writing: AtomicBool::new(false),
+        bar: Mutex::default(),
         is_reply_expected: AtomicBool::new(false),
         is_replying: AtomicBool::new(false),
         is_person_speaking: AtomicBool::new(false),
@@ -573,6 +650,7 @@ pub fn run(options: StartOptions, accounts: Arc<Accounts>) -> anyhow::Result<()>
         menu_seen: AtomicU64::new(0),
         reply_mode: SharedReplyMode::new(reply_mode),
         chosen_reply_mode: SharedReplyMode::new(reply_mode),
+        manner: SharedManner::new(manner_setting::load(options.voice.as_deref())),
         tutor_mode: SharedTutorMode::new(tutor_setting::load()),
         asks_first: AtomicBool::new(switches::ASK_FIRST.load()),
         displays: Mutex::new(displays),
@@ -612,8 +690,7 @@ pub fn run(options: StartOptions, accounts: Arc<Accounts>) -> anyhow::Result<()>
         Arc::clone(&is_ready),
         audio.as_ref().map(osd_audio::AudioIo::playback),
     );
-    spawn_task_hud(overlay, Arc::clone(&shared));
-    let captions = spawn_reply_captions(overlay, Arc::clone(&shared));
+    spawn_bar(overlay, Arc::clone(&shared), audio.as_ref().map(osd_audio::AudioIo::playback));
 
     // The cost of the API use since the app started, shown in the menu.
     let meter = Arc::new(osd_engine::cost::Meter::default());
@@ -642,9 +719,7 @@ pub fn run(options: StartOptions, accounts: Arc<Accounts>) -> anyhow::Result<()>
         None => (None, Vec::new()),
     };
     let mut model_instructions = match source {
-        Source::Brains(_) => {
-            osd_engine::local::instructions::build(width as u32, height as u32, options.voice())
-        }
+        Source::Brains(_) => osd_engine::local::instructions::build(width as u32, height as u32),
         Source::Realtime(_) => instructions::build(width as u32, height as u32, locator.is_some()),
     };
     if !tools.is_empty() {
@@ -684,7 +759,12 @@ pub fn run(options: StartOptions, accounts: Arc<Accounts>) -> anyhow::Result<()>
     }
     // After the added tools' note: these are the app's own tools.
     tools.push(calculator::tool_spec());
+    tools.push(file_search::tool_spec());
     tools.push(reply_mode::tool_spec());
+    tools.push(farewell::tool_spec());
+    if let Source::Brains(_) = source {
+        tools.push(settings_tool::tool_spec());
+    }
     // Lessons need the board to show them and a planner to write them.
     let planner = match options.lesson_model() {
         model if board.is_some() && !model.is_empty() => {
@@ -728,10 +808,23 @@ pub fn run(options: StartOptions, accounts: Arc<Accounts>) -> anyhow::Result<()>
         tools,
         is_text_only: false,
     };
+    let known_names: Arc<KnownNames> = Arc::default();
+    known_names.read();
     let brain = match &source {
         Source::Brains(brains) => BrainConfig::Local {
             chosen: brains.chosen(),
             settings,
+            manner: shared.manner.clone(),
+            names: NameNotes::new({
+                let known_names = Arc::clone(&known_names);
+                move |said| {
+                    let note = names::note(&known_names.names(), said);
+                    if let Some(note) = &note {
+                        session_log::record("names", note);
+                    }
+                    note
+                }
+            }),
             models: (!options.no_audio).then(speech_models_folder).transpose()?,
         },
         Source::Realtime(api_key) => BrainConfig::Realtime(RealtimeConfig {
@@ -780,13 +873,14 @@ pub fn run(options: StartOptions, accounts: Arc<Accounts>) -> anyhow::Result<()>
         last_k_press: std::cell::Cell::new(None),
         is_pressing_own_k: std::cell::Cell::new(false),
         memory: memory.clone(),
+        known_names: Arc::clone(&known_names),
     };
     if worker.planner.is_some() {
         let shared = Arc::clone(&shared);
         std::thread::spawn(move || {
             // The speech models first: the person waits for those.
             while shared.preparation().0 != Preparation::Done {
-                std::thread::sleep(HUD_INTERVAL);
+                std::thread::sleep(WARM_UP_POLL);
             }
             tutor::warm_up_text_reader();
         });
@@ -826,6 +920,7 @@ pub fn run(options: StartOptions, accounts: Arc<Accounts>) -> anyhow::Result<()>
         tracing::warn!(%error, "the phone cannot be let in");
     }
     let menu_executor = Arc::clone(&executor);
+    let shared_manner = shared.manner.clone();
     let conductor = Conductor {
         shared,
         work,
@@ -836,12 +931,12 @@ pub fn run(options: StartOptions, accounts: Arc<Accounts>) -> anyhow::Result<()>
         is_ready,
         call_turns: HashMap::new(),
         gate: gate::Gate::default(),
+        has_looked: false,
         signals: signals.clone(),
         transcript: batch::Transcript::default(),
         has_started: false,
         is_reply_active: false,
         is_reply_interrupted: false,
-        captions: Some(captions),
         meter: Arc::clone(&meter),
         board,
         instructed_tutor_mode,
@@ -851,8 +946,9 @@ pub fn run(options: StartOptions, accounts: Arc<Accounts>) -> anyhow::Result<()>
         last_words: String::new(),
         undone: None,
         show_phone_use: crate::status_item::show_phone_use,
+        is_leaving: false,
+        kept_language: shared_manner.get().spoken,
     };
-    let is_cursor_shown = !conductor.options.no_cursor;
     let should_check_for_update = conductor.options.update_check;
     let menu_cancel = Arc::clone(&conductor.shared.cancel);
     let menu_shared = Arc::clone(&conductor.shared);
@@ -872,106 +968,198 @@ pub fn run(options: StartOptions, accounts: Arc<Accounts>) -> anyhow::Result<()>
             }
         });
     }
-    // Held until the app exits: the item leaves the menu bar when dropped.
-    let status_item = crate::status_item::install(
+    let on_quit: Rc<dyn Fn()> = Rc::new(move || {
+        IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+        menu_cancel.store(true, Ordering::SeqCst);
+        release(&menu_executor);
+        session_log::record("end", "the person closed the app");
+        exit_process(0);
+    });
+    install_bar(mtm, &menu_shared, &signals, Rc::clone(&on_quit));
+    let _app_delegate = app_events::listen(
         mtm,
-        crate::status_item::Actions {
-            is_cursor_shown: std::cell::Cell::new(is_cursor_shown),
-            on_cursor_shown: Box::new(move |is_shown| {
-                session_log::record("cursor", if is_shown { "turned on" } else { "turned off" });
-                overlay.set_cursor_enabled(is_shown);
-            }),
-            is_reply_spoken: Box::new({
-                let shared = Arc::clone(&menu_shared);
-                move || shared.reply_mode.get() == ReplyMode::Voice
-            }),
-            on_reply_spoken: Box::new({
-                let shared = Arc::clone(&menu_shared);
-                move |is_spoken| {
-                    let mode = if is_spoken { ReplyMode::Voice } else { ReplyMode::Text };
-                    if can_speak && switch_reply_mode(&shared, mode, "the menu") {
-                        shared.send(EngineInput::Context(mode.note().to_owned()));
-                    }
-                }
-            }),
-            can_speak,
-            tutor_mode: Box::new({
-                let shared = Arc::clone(&menu_shared);
-                move || shared.tutor_mode.get()
-            }),
-            on_tutor_mode: Box::new({
-                let shared = Arc::clone(&menu_shared);
-                move |mode| {
-                    if can_tutor && switch_tutor_mode(&shared, mode, "the menu") {
-                        shared.send(EngineInput::Context(tutor_mode::changed_note(mode)));
-                    }
-                }
-            }),
-            can_tutor,
-            asks_first: Box::new({
-                let shared = Arc::clone(&menu_shared);
-                move || shared.asks_first.load(Ordering::SeqCst)
-            }),
-            on_asks_first: Box::new({
-                let shared = Arc::clone(&menu_shared);
-                move |is_on| switch_asking_first(&shared, is_on)
-            }),
-            brains: source.brains().map(|brains| brain_actions(mtm, brains)),
-            memory: menu_memory.map(|memory| memory_actions(mtm, memory, signals.clone())),
-            phone: phone_actions(mtm, &phone),
-            on_stop: Box::new({
-                let signals = signals.clone();
-                let shared = Arc::clone(&menu_shared);
-                move || stop_by_hand(&shared, &signals)
-            }),
-            on_task_toggle: Box::new({
-                let signals = signals.clone();
-                move |shown| {
-                    let _ = signals.send(Signal::TaskToggle(shown));
-                }
-            }),
-            task_shown_at_open: std::cell::Cell::new(crate::status_item::TaskShown::None),
-            task_line: Box::new({
-                let shared = Arc::clone(&menu_shared);
-                move || shared.hud().map(|hud| hud.line)
-            }),
-            on_menu_shown: Box::new({
-                let shared = Arc::clone(&menu_shared);
-                move |is_open| shared.on_menu_shown(is_open)
-            }),
-            on_task_stop: Box::new(move || {
-                let _ = signals.send(Signal::TaskStop);
-            }),
-            task_shown: Box::new({
-                let shared = Arc::clone(&menu_shared);
-                move || {
-                    let desk = shared.task();
-                    if desk.is_paused() {
-                        crate::status_item::TaskShown::Paused
-                    } else if desk.is_running() {
-                        crate::status_item::TaskShown::Running
-                    } else {
-                        crate::status_item::TaskShown::None
-                    }
-                }
-            }),
-            newer_version,
-            cost: Box::new(move || meter.summary()),
-            on_quit: Box::new(move || {
-                IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
-                menu_cancel.store(true, Ordering::SeqCst);
-                release(&menu_executor);
-                session_log::record("end", "quit from the menu bar");
-                exit_process(0);
-            }),
-        },
+        &app,
+        app_events::Events { on_reopen: Box::new(settings_window::show), on_quit: Rc::clone(&on_quit) },
     );
+    let actions = Rc::new(crate::status_item::Actions {
+        on_settings: Box::new(settings_window::show),
+        voice: source.brains().map(|_| voice_actions(&menu_shared)),
+        names: Box::new(names_setting::load),
+        on_names: Box::new(move |names| match names_setting::save(&names) {
+            Ok(()) => known_names.read(),
+            Err(error) => tracing::warn!(%error, "the names could not be saved"),
+        }),
+        is_cursor_shown: std::cell::Cell::new(is_cursor_shown),
+        on_cursor_shown: Box::new(move |is_shown| {
+            session_log::record("cursor", if is_shown { "turned on" } else { "turned off" });
+            overlay.set_cursor_enabled(is_shown);
+            save_switch(switches::CURSOR, || is_shown);
+        }),
+        is_reply_spoken: Box::new({
+            let shared = Arc::clone(&menu_shared);
+            move || shared.reply_mode.get() == ReplyMode::Voice
+        }),
+        on_reply_spoken: Box::new({
+            let shared = Arc::clone(&menu_shared);
+            move |is_spoken| {
+                let mode = if is_spoken { ReplyMode::Voice } else { ReplyMode::Text };
+                if can_speak && switch_reply_mode(&shared, mode, "the menu") {
+                    shared.send(EngineInput::Context(mode.note().to_owned()));
+                }
+            }
+        }),
+        can_speak,
+        tutor_mode: Box::new({
+            let shared = Arc::clone(&menu_shared);
+            move || shared.tutor_mode.get()
+        }),
+        on_tutor_mode: Box::new({
+            let shared = Arc::clone(&menu_shared);
+            move |mode| {
+                if can_tutor && switch_tutor_mode(&shared, mode, "the menu") {
+                    shared.send(EngineInput::Context(tutor_mode::changed_note(mode)));
+                }
+            }
+        }),
+        can_tutor,
+        asks_first: Box::new({
+            let shared = Arc::clone(&menu_shared);
+            move || shared.asks_first.load(Ordering::SeqCst)
+        }),
+        on_asks_first: Box::new({
+            let shared = Arc::clone(&menu_shared);
+            move |is_on| switch_asking_first(&shared, is_on)
+        }),
+        brains: source.brains().map(|brains| brain_actions(mtm, brains)),
+        memory: menu_memory.map(|memory| memory_actions(mtm, memory, signals.clone())),
+        phone: phone_actions(mtm, &phone),
+        on_stop: Box::new({
+            let signals = signals.clone();
+            let shared = Arc::clone(&menu_shared);
+            move || stop_by_hand(&shared, &signals)
+        }),
+        on_task_toggle: Box::new({
+            let signals = signals.clone();
+            move |shown| {
+                let _ = signals.send(Signal::TaskToggle(shown));
+            }
+        }),
+        task_shown_at_open: std::cell::Cell::new(crate::status_item::TaskShown::None),
+        task_line: Box::new({
+            let shared = Arc::clone(&menu_shared);
+            move || shared.hud().map(|hud| hud.line)
+        }),
+        on_menu_shown: Box::new({
+            let shared = Arc::clone(&menu_shared);
+            move |is_open| shared.on_menu_shown(is_open)
+        }),
+        on_task_stop: Box::new(move || {
+            let _ = signals.send(Signal::TaskStop);
+        }),
+        task_shown: Box::new({
+            let shared = Arc::clone(&menu_shared);
+            move || {
+                let desk = shared.task();
+                if desk.is_paused() {
+                    crate::status_item::TaskShown::Paused
+                } else if desk.is_running() {
+                    crate::status_item::TaskShown::Running
+                } else {
+                    crate::status_item::TaskShown::None
+                }
+            }
+        }),
+        newer_version,
+        cost: Box::new(move || meter.summary()),
+        on_quit,
+    });
+    settings_window::install(mtm, Rc::clone(&actions));
+    // Held until the app exits: the item leaves the menu bar when dropped.
+    let status_item = crate::status_item::install(mtm, actions);
 
     app.run();
     drop(status_item);
     drop(key_monitor);
     drop(audio);
     Ok(())
+}
+
+/// Puts the bar at the top of the main display, where the person left it.
+fn install_bar(
+    mtm: MainThreadMarker,
+    shared: &Arc<Shared>,
+    signals: &mpsc::Sender<Signal>,
+    on_quit: Rc<dyn Fn()>,
+) {
+    let actions = BarActions {
+        on_mute: Box::new({
+            let shared = Arc::clone(shared);
+            move |is_muted| {
+                shared.is_muted.store(is_muted, Ordering::SeqCst);
+                session_log::record("microphone", if is_muted { "turned off" } else { "turned on" });
+            }
+        }),
+        on_settings: Box::new(settings_window::show),
+        on_quit: Box::new(move || on_quit()),
+        on_stop: Box::new({
+            let (shared, signals) = (Arc::clone(shared), signals.clone());
+            move || stop_by_hand(&shared, &signals)
+        }),
+        on_writing: Box::new({
+            let (shared, signals) = (Arc::clone(shared), signals.clone());
+            move |is_writing| {
+                shared.is_writing.store(is_writing, Ordering::SeqCst);
+                // The conductor only stops when the process exits.
+                let _ = signals.send(Signal::Writing(is_writing));
+            }
+        }),
+        on_written: Box::new({
+            let signals = signals.clone();
+            move |text| {
+                let _ = signals.send(Signal::Written(text));
+            }
+        }),
+        on_touched: Box::new({
+            let shared = Arc::clone(shared);
+            move || shared.note_own_click()
+        }),
+        on_moved: Box::new(|offset| {
+            if let Err(error) = bar_setting::save(offset) {
+                tracing::warn!(%error, "the place of the bar could not be saved");
+            }
+        }),
+    };
+    if !osd_overlay::install_bar(mtm, bar_setting::load(), actions) {
+        session_log::record("bar", "off: no screen to put it on");
+    }
+}
+
+/// What the settings of the voice do.
+fn voice_actions(shared: &Arc<Shared>) -> crate::status_item::VoiceActions {
+    crate::status_item::VoiceActions {
+        manner: Box::new({
+            let shared = Arc::clone(shared);
+            move || shared.manner.get()
+        }),
+        on_voice: Box::new({
+            let shared = Arc::clone(shared);
+            move |voice| choose_voice(&shared, voice, "the settings")
+        }),
+        on_language: Box::new({
+            let shared = Arc::clone(shared);
+            move |language| choose_language(&shared, language, "the settings")
+        }),
+        on_sample: Box::new({
+            let shared = Arc::clone(shared);
+            move || {
+                // It would break off what is being said or done.
+                if !shared.is_busy() {
+                    let language = shared.manner.get().language();
+                    shared.send(EngineInput::Say(phrases::sample(language).to_owned()));
+                }
+            }
+        }),
+    }
 }
 
 /// What the menu's "Brain" does.
@@ -1158,11 +1346,14 @@ fn start_audio(
     let inputs = shared.inputs.clone();
     let levels = Arc::clone(shared);
     let audio = osd_audio::start(SAMPLE_RATE, should_cancel_echo, move |samples| {
-        let level = osd_audio::loudness_pcm16(&samples);
+        let is_off = levels.is_muted.load(Ordering::SeqCst);
+        let level = if is_off { 0.0 } else { osd_audio::loudness_pcm16(&samples) };
         levels.microphone_level.store(level.to_bits(), Ordering::Relaxed);
         let is_speaking = slot.lock().ok().and_then(|slot| slot.as_ref().map(osd_audio::Playback::is_active));
         // With the person away, what is heard at the Mac is not them.
-        let is_muted = is_speaking == Some(true) || levels.is_on_phone.load(Ordering::SeqCst);
+        let is_muted = is_speaking == Some(true)
+            || levels.is_muted.load(Ordering::SeqCst)
+            || levels.is_on_phone.load(Ordering::SeqCst);
         let samples = if is_muted { vec![0; samples.len()] } else { samples };
         if let Some(route) = &wake_listener {
             // The listener decides what reaches the model, and checks readiness itself.
@@ -1207,6 +1398,10 @@ fn start_key_monitor(
         if shared.is_on_phone.load(Ordering::SeqCst) {
             // The conductor only stops when the process exits.
             let _ = signals.send(Signal::BackAtMac);
+        }
+        if key == PersonKey::Pressed && shared.is_writing.load(Ordering::SeqCst) {
+            // Words for the assistant, not for the app it works in.
+            return;
         }
         // The person's own key or click while the assistant acts for a task takes the Mac
         // back from it. Between rounds, or while it waits, the Mac is theirs anyway; and a
@@ -1291,7 +1486,7 @@ fn spawn_cursor_mood(
             });
             if mood != shown {
                 shown = mood;
-                overlay.set_cursor_mood(mood);
+                overlay.set_mood(mood);
             }
             shared.hub.set_state(state_for_phone(
                 mood,
@@ -1306,7 +1501,7 @@ fn spawn_cursor_mood(
             level = osd_overlay::cursor::follow_level(level, f64::from(heard));
             if (level - sent_level).abs() >= LEVEL_STEP || (level == 0.0 && sent_level != 0.0) {
                 sent_level = level;
-                overlay.set_cursor_level(level);
+                overlay.set_level(level);
             }
         }
     });
@@ -1330,59 +1525,31 @@ const FOCUS_WAIT: Duration = Duration::from_millis(600);
 
 /// How long `pick #N` waits for a menu's list to open.
 const PICK_OPEN_WAIT: Duration = Duration::from_secs(1);
-/// Keeps the task pill and the arc around the cursor up to date while a task is open, and
-/// takes them away when it ends.
-fn spawn_task_hud(overlay: OverlayHandle, shared: Arc<Shared>) {
+/// Keeps what the bar says, and the arc around the cursor while a task is open, up to date.
+fn spawn_bar(overlay: OverlayHandle, shared: Arc<Shared>, playback: Option<osd_audio::Playback>) {
     std::thread::spawn(move || {
-        let mut shown: Option<osd_engine::task_hud::Hud> = None;
+        let mut shown = Shown::default();
         loop {
-            std::thread::sleep(HUD_INTERVAL);
-            let hud = shared.hud();
-            if hud == shown {
+            std::thread::sleep(BAR_INTERVAL);
+            let is_speaking = playback.as_ref().is_some_and(osd_audio::Playback::is_active);
+            let now = shared.shown_in_bar(is_speaking);
+            if now == shown {
                 continue;
             }
-            if hud.as_ref().map(|hud| &hud.line) != shown.as_ref().map(|hud| &hud.line) {
-                overlay.set_hud(hud.as_ref().map(|hud| hud.line.clone()));
+            let done = |shown: &Shown| shown.task.as_ref().and_then(|task| task.done);
+            if done(&now) != done(&shown) {
+                overlay.set_cursor_progress(done(&now));
             }
-            let progress = hud.as_ref().and_then(|hud| hud.progress);
-            if progress != shown.as_ref().and_then(|hud| hud.progress) {
-                overlay.set_cursor_progress(progress);
-            }
-            shown = hud;
+            overlay.show_in_bar(now.clone());
+            shown = now;
         }
     });
 }
 
-/// How often the task pill is brought up to date: its clock shows seconds.
-const HUD_INTERVAL: Duration = Duration::from_millis(500);
-
-/// Shows each written reply sent to the returned queue as a caption on the main display, until
-/// it has had time to be read or a newer one replaces it.
-fn spawn_reply_captions(overlay: OverlayHandle, shared: Arc<Shared>) -> mpsc::Sender<String> {
-    let (captions, queue) = mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        let mut next = queue.recv().ok();
-        while let Some(text) = next.take() {
-            let (width, height) = shared.displays().main().picture_size();
-            let Some(command) = osd_overlay::caption::caption(&text, width, height) else {
-                next = queue.recv().ok();
-                continue;
-            };
-            overlay.apply(command);
-            match queue.recv_timeout(osd_overlay::caption::caption_time(&text)) {
-                Ok(newer) => next = Some(newer),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    overlay.apply(osd_overlay::caption::clear_caption());
-                    next = queue.recv().ok();
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    overlay.apply(osd_overlay::caption::clear_caption());
-                }
-            }
-        }
-    });
-    captions
-}
+/// How often the bar is brought up to date.
+const BAR_INTERVAL: Duration = Duration::from_millis(80);
+/// How often the start of the text reader checks whether it is its turn.
+const WARM_UP_POLL: Duration = Duration::from_millis(500);
 
 /// Sets whether replies are spoken or written, at the request of `by`, and keeps the choice
 /// for the next launch. Returns true when it changed.
@@ -1396,6 +1563,27 @@ fn switch_reply_mode(shared: &Shared, mode: ReplyMode, by: &str) -> bool {
         tracing::warn!(%error, "the reply mode could not be saved");
     }
     true
+}
+
+/// Has the assistant speak in `voice` from its next words on, at the request of `by`, and keeps
+/// the choice for the next launch.
+fn choose_voice(shared: &Shared, voice: &str, by: &str) {
+    shared.manner.choose_voice(voice);
+    session_log::record("voice", &format!("{voice} by {by}"));
+    if let Err(error) = manner_setting::save_voice(|| shared.manner.get().voice) {
+        tracing::warn!(%error, "the voice could not be saved");
+    }
+}
+
+/// Has the assistant answer in `language`, or in the one the person speaks, at the request of
+/// `by`, and keeps the choice for the next launch.
+fn choose_language(shared: &Shared, language: Option<Language>, by: &str) {
+    shared.manner.choose_language(language);
+    let shown = language.map_or("as spoken", Language::name);
+    session_log::record("language", &format!("{shown} by {by}"));
+    if let Err(error) = manner_setting::save_language(|| shared.manner.get().chosen) {
+        tracing::warn!(%error, "the language could not be saved");
+    }
 }
 
 /// Sets whether risky clicks wait for the person to allow them, and keeps the choice for the
@@ -1445,6 +1633,45 @@ impl Conductor {
                 switch_tutor_mode(&self.shared, mode, "the model");
                 format!("Done. {}", mode.note())
             }
+        }
+    }
+
+    /// Carries out a `settings` call and says what came of it, for the model.
+    fn answer_settings(&self, arguments: &str) -> String {
+        match settings_tool::requested(arguments) {
+            Err(reason) => format!("Not done: {reason}."),
+            Ok(Request::Open) if self.shared.is_on_phone.load(Ordering::SeqCst) => {
+                "Not done: the settings window can only be seen at the Mac, and they are on the phone."
+                    .to_owned()
+            }
+            Ok(Request::Open) => {
+                settings_window::show_soon();
+                "Done. The settings window is open in front of everything; it is not in your pictures."
+                    .to_owned()
+            }
+            Ok(Request::Change { voice, language }) => {
+                let before = self.shared.manner.get();
+                if let Some(voice) = voice {
+                    choose_voice(&self.shared, voice, "the model");
+                }
+                if let Some(language) = language {
+                    choose_language(&self.shared, language, "the model");
+                }
+                let note = self.shared.manner.get().note(Some(&before));
+                std::iter::once("Done.".to_owned()).chain(note).collect::<Vec<_>>().join(" ")
+            }
+        }
+    }
+
+    /// Keeps the language the person speaks for the next launch, once it is another one.
+    fn keep_spoken_language(&mut self) {
+        let spoken = self.shared.manner.get().spoken;
+        if std::mem::replace(&mut self.kept_language, spoken) == spoken {
+            return;
+        }
+        session_log::record("language", &format!("the person speaks {}", spoken.name()));
+        if let Err(error) = manner_setting::save_spoken(spoken) {
+            tracing::warn!(%error, "the language could not be saved");
         }
     }
 
@@ -1611,12 +1838,9 @@ fn protected_frontmost_app() -> Option<String> {
         .map(|app| app.name)
 }
 
-/// Refuses to go on while an app that holds secrets is frontmost.
+/// As [`runner::refuse_protected_app`], in words for the model.
 fn refuse_protected_app() -> Result<(), String> {
-    match protected_frontmost_app() {
-        Some(app) => Err(format!("{app} is protected; OpenSkyDrive does not control or read it")),
-        None => Ok(()),
-    }
+    runner::refuse_protected_app().map_err(|error| error.to_string())
 }
 
 /// The chess board a grid covers, in picture pixels.
@@ -1713,6 +1937,8 @@ struct Conductor {
     call_turns: HashMap<String, u64>,
     /// Decides whether a sound from the microphone stops the assistant.
     gate: gate::Gate,
+    /// The screen was looked at when the sound that holds the assistant began.
+    has_looked: bool,
     /// For timers that report back to this conductor.
     signals: mpsc::Sender<Signal>,
     /// What was said lately, to hand to a renewed session.
@@ -1724,8 +1950,6 @@ struct Conductor {
     /// True from an interruption until the interrupted reply has ended. Batches that begin
     /// in between belong to that reply and must not run.
     is_reply_interrupted: bool,
-    /// Shows a written reply on the screen for a while; `None` where there is no overlay.
-    captions: Option<mpsc::Sender<String>>,
     /// Where the cost of the API use is added up.
     meter: Arc<osd_engine::cost::Meter>,
     /// The teaching board, put away by a stop.
@@ -1745,6 +1969,10 @@ struct Conductor {
     undone: Option<Undone>,
     /// Shows at the Mac whether it is used from the phone.
     show_phone_use: fn(bool),
+    /// The person wants the app closed, which waits until goodbye was said.
+    is_leaving: bool,
+    /// The language they speak, as it is kept for the next launch.
+    kept_language: Language,
 }
 
 impl Conductor {
@@ -1755,7 +1983,16 @@ impl Conductor {
         let mut had_audio = false;
         for signal in signals {
             let event = match signal {
+                Signal::Engine(
+                    EngineEvent::SpeechStarted
+                    | EngineEvent::SpeechStopped { .. }
+                    | EngineEvent::UserText { .. },
+                ) if self.is_leaving => continue,
                 Signal::Engine(event) => event,
+                Signal::Leave => {
+                    self.stop_and_let_go();
+                    return Ending::Exit(0);
+                }
                 Signal::Reconnecting => {
                     // Nothing may be sent or carried out until the new session is ready.
                     self.is_ready.store(false, Ordering::SeqCst);
@@ -1796,7 +2033,7 @@ impl Conductor {
                     return Ending::Failed(reason);
                 }
                 Signal::StopKey => {
-                    session_log::record("stop", "asked for by the keyboard or the menu bar");
+                    session_log::record("stop", "asked for by hand: a key, the menu, the bar or the phone");
                     tracing::info!("stopped by the person");
                     self.stop_everything();
                     continue;
@@ -1832,6 +2069,20 @@ impl Conductor {
                     } else {
                         self.unasked.push(text);
                     }
+                    continue;
+                }
+                Signal::Written(text) => {
+                    print_line("You", &text);
+                    self.shared.hub.say(Speaker::Person, &text);
+                    if self.is_ready.load(Ordering::SeqCst) {
+                        self.on_written(text);
+                    } else {
+                        self.unasked.push(text);
+                    }
+                    continue;
+                }
+                Signal::Writing(is_writing) => {
+                    self.set_held(is_writing);
                     continue;
                 }
                 Signal::PhoneActs(free) => {
@@ -1958,7 +2209,14 @@ impl Conductor {
                 EngineEvent::AssistantText(text) => {
                     spoken.push_str(&text);
                     self.shared.hub.set_reply(&spoken);
+                    if !self.shared.is_on_phone.load(Ordering::SeqCst) && !self.is_reply_interrupted {
+                        self.shared.tell_bar(match self.shared.reply_mode.get() {
+                            ReplyMode::Voice => Line::Said(spoken.clone()),
+                            ReplyMode::Text => Line::Written(spoken.clone()),
+                        });
+                    }
                 }
+                EngineEvent::Hearing(words) => self.shared.tell_bar(Line::Heard(format!("{words}…"))),
                 EngineEvent::UserText { item_id, text } => {
                     session_log::record("you", &osd_memory::without_password(text.trim()));
                     let step = self.gate.on_transcript(&item_id, &text);
@@ -1968,7 +2226,12 @@ impl Conductor {
                     if !is_noise {
                         self.take_note(&text);
                         self.shared.hub.say(Speaker::Person, &text);
+                        self.shared.tell_bar(Line::Heard(text.clone()));
                         print_line("You", text.trim());
+                    }
+                    if !is_noise && !self.gate.is_sound_coming_in() && farewell::is_farewell(&text) {
+                        self.end_conversation();
+                        continue;
                     }
                     // "Stop", "pause" or "continue" about an open task acts at once, without
                     // waiting for the model to understand it.
@@ -2063,6 +2326,25 @@ impl Conductor {
                     had_call = true;
                     self.answer_here(call_id, |conductor| conductor.answer_reply_mode(&arguments));
                 }
+                EngineEvent::ToolCall { call_id, name, arguments } if name == settings_tool::TOOL_NAME => {
+                    had_call = true;
+                    self.answer_here(call_id, |conductor| conductor.answer_settings(&arguments));
+                }
+                EngineEvent::ToolCall { call_id, name, .. } if name == farewell::TOOL_NAME => {
+                    had_call = true;
+                    if self.shared.is_on_phone.load(Ordering::SeqCst) {
+                        self.answer_here(call_id, |_| NOT_FROM_PHONE.to_owned());
+                        continue;
+                    }
+                    session_log::record("end", "the model closes the app at the person's word");
+                    self.shared.task().stop_by_person(self.shared.now());
+                    if spoken.trim().is_empty() {
+                        self.say_goodbye();
+                    } else {
+                        // The rest of the reply is its goodbye.
+                        self.leave_soon();
+                    }
+                }
                 EngineEvent::ToolCall { call_id, name, arguments } if name == calculator::TOOL_NAME => {
                     had_call = true;
                     self.answer_here(call_id, |_| calculator::answer(&arguments));
@@ -2117,21 +2399,20 @@ impl Conductor {
                         self.remember(Event::Answered(&spoken));
                         self.shared.hub.say(Speaker::Assistant, &spoken);
                         print_line("OpenSkyDrive", spoken.trim());
-                        // A written reply is shown on the screen, unless it was stopped or is
-                        // read on the phone.
-                        if was_written
-                            && status != "cancelled"
-                            && !self.shared.is_on_phone.load(Ordering::SeqCst)
-                            && let Some(captions) = &self.captions
-                        {
-                            let _ = captions.send(spoken.trim().to_owned());
-                        }
                     }
                     if status != "completed" {
                         session_log::record("reply", &format!("ended as {status}"));
                     }
                     spoken.clear();
                     tracing::debug!(status, "reply ended");
+                    if self.is_leaving && status == "completed" {
+                        self.wait_for_playback();
+                        if was_written {
+                            std::thread::sleep(GOODBYE_READING);
+                        }
+                        self.stop_and_let_go();
+                        return Ending::Exit(0);
+                    }
                     // A reply without commands means the model is done and waiting for the person.
                     let is_idle = !had_call && !is_followup_requested && status == "completed";
                     // Unless a task is still running: a silent stall is reminded to carry on,
@@ -2164,6 +2445,7 @@ impl Conductor {
                     }
                     if self.options.exit_when_idle && is_idle {
                         self.wait_for_playback();
+                        std::thread::sleep(Duration::from_secs_f64(self.options.linger.min(600.0)));
                         self.stop_and_let_go();
                         return Ending::Exit(0);
                     }
@@ -2185,6 +2467,16 @@ impl Conductor {
                     if Kind::of(&model) != Kind::ChatGpt {
                         self.meter.add(&model, &osd_engine::cost::Usage::Reply(usage));
                     }
+                    session_log::record(
+                        "cost",
+                        &format!(
+                            "{} so far; this request: {} tokens read, {} of them kept from before, {} written",
+                            self.meter.summary(),
+                            usage.input,
+                            usage.details.cached_text_in,
+                            usage.output
+                        ),
+                    );
                 }
                 EngineEvent::Switched(model) => {
                     session_log::record("brain", &format!("{model} answers from now on"));
@@ -2306,6 +2598,10 @@ impl Conductor {
     /// whatever is going on, and is answered with the screen as it is now.
     fn on_written(&mut self, text: String) {
         self.write_down(&text);
+        // Away from the Mac they could not open the app again.
+        if !self.shared.is_on_phone.load(Ordering::SeqCst) && farewell::is_farewell(&text) {
+            return self.end_conversation();
+        }
         let is_answer = self.shared.task().is_awaiting_answer();
         if is_answer {
             self.shared.task().answer_heard();
@@ -2346,6 +2642,7 @@ impl Conductor {
 
     fn write_down(&mut self, text: &str) {
         session_log::record("typed", &osd_memory::without_password(text));
+        self.shared.tell_bar(Line::Heard(text.to_owned()));
         self.take_note(text);
     }
 
@@ -2355,6 +2652,7 @@ impl Conductor {
         self.remember(Event::Asked(text));
         text.clone_into(&mut self.last_words);
         self.undone = None;
+        self.keep_spoken_language();
     }
 
     /// Hands the model what the person wrote and has it answer.
@@ -2495,10 +2793,15 @@ impl Conductor {
     /// True while the assistant is talking or acting, or is about to.
     fn is_busy(&self) -> bool {
         self.is_reply_active
-            || !self.call_turns.is_empty()
+            || self.is_acting()
+            || self.playback.as_ref().is_some_and(osd_audio::Playback::is_active)
+    }
+
+    /// True while the model's commands are carried out, or it is about to go on from there.
+    fn is_acting(&self) -> bool {
+        !self.call_turns.is_empty()
             || self.shared.is_executing.load(Ordering::SeqCst)
             || self.shared.is_reply_expected.load(Ordering::SeqCst)
-            || self.playback.as_ref().is_some_and(osd_audio::Playback::is_active)
     }
 
     /// Carries out what the gate decided about a sound from the microphone.
@@ -2509,6 +2812,12 @@ impl Conductor {
             gate::Step::Pause => {
                 session_log::record("pause", "a sound was heard; waiting to learn if it is speech");
                 self.set_held(true);
+                // Only the voice is held: the model can be asked while the person still speaks,
+                // as when it is idle. The worker of a held batch looks at nothing.
+                self.has_looked = !self.is_acting();
+                if self.has_looked {
+                    self.send_work(Work::Picture);
+                }
             }
             gate::Step::Wait(item_id) => {
                 let signals = self.signals.clone();
@@ -2527,7 +2836,10 @@ impl Conductor {
             }
             gate::Step::Interrupt { should_reply } => {
                 self.shared.task().pause_for_person(self.shared.now());
-                self.interrupt();
+                self.stop_current(EngineInput::Yield);
+                if !self.has_looked {
+                    self.send_work(Work::Picture);
+                }
                 if should_reply {
                     self.ask_for_reply();
                 }
@@ -2554,16 +2866,24 @@ impl Conductor {
         self.send_work(Work::Reply);
     }
 
-    /// Pauses or resumes the assistant's voice and its next commands, losing neither.
+    /// Pauses or resumes the assistant's voice and its next commands, losing neither. They wait
+    /// for a person who writes as for one who speaks.
     fn set_held(&self, is_held: bool) {
+        let is_held = is_held || self.shared.is_writing.load(Ordering::SeqCst);
         self.shared.is_held.store(is_held, Ordering::SeqCst);
         if let Some(playback) = &self.playback {
             playback.set_paused(is_held);
         }
     }
 
-    /// The person started speaking: stop talking, stop acting, let go of everything.
+    /// Stops what goes on and looks at the screen, as it is from here on.
     fn interrupt(&mut self) {
+        self.stop_current(EngineInput::Cancel);
+        self.send_work(Work::Picture);
+    }
+
+    /// Stops talking and acting and lets go of everything. `stop` is what the model is sent.
+    fn stop_current(&mut self, stop: EngineInput) {
         self.gate.reset();
         self.shared.is_held.store(false, Ordering::SeqCst);
         self.shared.is_reply_expected.store(false, Ordering::SeqCst);
@@ -2577,23 +2897,46 @@ impl Conductor {
             playback.clear();
         }
         // Drops a reply that is owed or on its way, so the model does not talk over the person.
-        self.shared.send(EngineInput::Cancel);
+        self.shared.send(stop);
         // The cancel flag makes a running command return at once, which frees the lock.
         (self.let_go)();
-        // The model should see the screen as it is when the person speaks.
-        self.send_work(Work::Picture);
     }
 
-    /// Waits for the spoken answer to finish playing, then lingers.
+    /// Closes the app at the person's word: at once, but for a goodbye.
+    fn end_conversation(&mut self) {
+        session_log::record("end", "the person ended the conversation");
+        self.stop_everything();
+        self.say_goodbye();
+    }
+
+    /// Says goodbye, after which the app closes.
+    fn say_goodbye(&mut self) {
+        let words = goodbye(self.shared.manner.get().language());
+        self.shared.send(EngineInput::Say(words.to_owned()));
+        self.leave_soon();
+    }
+
+    /// Closes the app once the reply that is on its way is over, or after a while without it.
+    fn leave_soon(&mut self) {
+        self.is_leaving = true;
+        let signals = self.signals.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(GOODBYE_WAIT);
+            // The conductor only stops when the process exits.
+            let _ = signals.send(Signal::Leave);
+        });
+    }
+
+    /// Waits for the spoken answer to finish playing.
     fn wait_for_playback(&self) {
         // Nothing after this point can end a pause, so the rest of the answer is played now.
+        self.shared.is_writing.store(false, Ordering::SeqCst);
         self.set_held(false);
         let deadline = Instant::now() + MAX_PLAYBACK_WAIT;
         while self.playback.as_ref().is_some_and(osd_audio::Playback::is_active) && Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(50));
         }
-        std::thread::sleep(Duration::from_secs_f64(self.options.linger.min(600.0)));
     }
 
     fn send_work(&self, work: Work) {
@@ -2727,6 +3070,8 @@ struct Worker {
     is_pressing_own_k: std::cell::Cell<bool>,
     /// The journal, unless it is turned off.
     memory: Option<Memory>,
+    /// The apps and folders of this Mac.
+    known_names: Arc<KnownNames>,
 }
 
 /// How watching the board for the opponent's reply ended.
@@ -2821,7 +3166,13 @@ impl Worker {
                     });
                 }
                 Work::Tool { call_id, name, arguments, turn } => {
-                    let report = self.use_tool(&name, &arguments, turn);
+                    let report = if name == file_search::TOOL_NAME {
+                        session_log::record("tool", &format!("{name} {arguments}"));
+                        self.shared.tell_bar(Line::Doing("Looking for files".to_owned()));
+                        file_search::answer(&arguments, &self.known_names.names())
+                    } else {
+                        self.use_tool(&name, &arguments, turn)
+                    };
                     // Like a batch, a call from before the person spoke gets no reply of its own.
                     let should_reply = !self.is_stale(turn);
                     self.shared.send(EngineInput::CallResult {
@@ -4130,7 +4481,7 @@ impl Worker {
             // The same checks as before any line: a stop, the person, a protected app.
             self.wait_while_held(turn);
             self.check_waiting(turn)?;
-            runner::refuse_protected_app().map_err(|error| error.to_string())?;
+            refuse_protected_app()?;
             // An option is pressed here without a click, so the chip that approves risky
             // clicks never sees it: one that reads as risky is not pressed at all.
             let risky: std::cell::RefCell<Option<(crate::risk::Risk, String)>> =
@@ -4257,6 +4608,12 @@ impl Worker {
         let shown = if is_stray_text { batch::hidden(line) } else { batch::loggable(line) };
         tracing::info!(command = %shown, "command");
         session_log::record("command", &shown);
+        if let Ok(command) = &parsed
+            && !is_stray_text
+        {
+            let now = self.shared.now();
+            self.shared.bar().act(command, now);
+        }
         if is_stray_text {
             release(&self.executor);
             session_log::record("failed", batch::AIMED_AFTER_TEXT);
@@ -4655,6 +5012,8 @@ impl Worker {
         // The frontmost app was checked already; this covers a protected window that is
         // visible behind or beside it.
         runner::refuse_protected_window(&places).map_err(|error| error.to_string())?;
+        // The bar is not in the model's pictures, so it cannot know that it aims at it.
+        let _way = self.overlay.make_way(places.iter().map(|place| (place.x, place.y)));
         if let Some(target) = cursor_target(command) {
             self.overlay.set_cursor(target);
         }
@@ -4778,6 +5137,9 @@ mod tests {
             is_chess_stopped: AtomicBool::new(false),
             is_watch_queued: AtomicBool::new(false),
             is_held: AtomicBool::new(false),
+            is_muted: AtomicBool::new(false),
+            is_writing: AtomicBool::new(false),
+            bar: Mutex::default(),
             is_reply_expected: AtomicBool::new(false),
             is_replying: AtomicBool::new(false),
             is_person_speaking: AtomicBool::new(false),
@@ -4793,6 +5155,7 @@ mod tests {
             menu_seen: AtomicU64::new(0),
             reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
             chosen_reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
+            manner: SharedManner::default(),
             tutor_mode: SharedTutorMode::default(),
             asks_first: AtomicBool::new(false),
             displays: Mutex::new(crate::displays::tests::only_the_mac()),

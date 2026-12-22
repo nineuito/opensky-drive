@@ -5,6 +5,8 @@ use crate::settings;
 
 /// Whether a click that pays, buys, sends or deletes waits for the person to allow it.
 pub const ASK_FIRST: Switch = Switch { file_name: "ask-first", is_on_at_first: false };
+/// Whether the assistant's own cursor flies to where it acts.
+pub const CURSOR: Switch = Switch { file_name: "cursor", is_on_at_first: false };
 /// Whether what happens is written into the memory.
 pub const REMEMBER: Switch = Switch { file_name: "remember", is_on_at_first: true };
 
@@ -51,11 +53,11 @@ fn format(is_on: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{ASK_FIRST, PHONE_REMOTE, REMEMBER, format};
+    use super::{ASK_FIRST, CURSOR, PHONE_REMOTE, REMEMBER, format};
 
     #[test]
     fn each_choice_reads_back_as_itself() {
-        for switch in [ASK_FIRST, REMEMBER, PHONE_REMOTE] {
+        for switch in [ASK_FIRST, CURSOR, REMEMBER, PHONE_REMOTE] {
             for is_on in [true, false] {
                 assert_eq!(switch.parse(Some(format(is_on))), is_on);
             }
@@ -66,6 +68,7 @@ mod tests {
     fn a_missing_empty_or_unknown_file_leaves_a_switch_as_it_was_at_first() {
         for text in [None, Some(""), Some("\n"), Some("yes"), Some("on off")] {
             assert!(!ASK_FIRST.parse(text), "{text:?}");
+            assert!(!CURSOR.parse(text), "{text:?}");
             assert!(REMEMBER.parse(text), "{text:?}");
             assert!(!PHONE_REMOTE.parse(text), "{text:?}");
         }

@@ -11,7 +11,8 @@
 
 use osd_engine::chatgpt::Account;
 use osd_engine::cost::{Meter, Usage};
-use osd_engine::local::{Access, Engine, STANDARD_VOICE, ServiceConfig, instructions};
+use osd_engine::local::{Access, Engine, NameNotes, STANDARD_VOICE, ServiceConfig, instructions};
+use osd_engine::manner::SharedManner;
 use osd_engine::protocol::SessionSettings;
 use osd_engine::realtime::ApiKey;
 use osd_engine::reply_mode::{ReplyMode, SharedReplyMode};
@@ -212,7 +213,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let speech = std::env::var_os("OSD_PROBE_SPEECH").map(PathBuf::from);
     let settings = SessionSettings {
-        instructions: instructions::build(1280, 831, STANDARD_VOICE),
+        instructions: instructions::build(1280, 831),
         voice: STANDARD_VOICE.to_owned(),
         tools: Vec::new(),
         is_text_only: speech.is_none(),
@@ -229,7 +230,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = config.model.clone();
     let started = Instant::now();
     let (_choice, chosen) = watch::channel(config);
-    let mut engine = Engine::start(chosen, settings, reply_mode, speech.as_deref()).await?;
+    let (manner, names) = (SharedManner::default(), NameNotes::default());
+    let mut engine = Engine::start(chosen, settings, reply_mode, manner, names, speech.as_deref()).await?;
     eprintln!("ready after {} ms", started.elapsed().as_millis());
     let (inputs, mut incoming) = unbounded_channel();
     let (microphone, to_say) = unbounded_channel();

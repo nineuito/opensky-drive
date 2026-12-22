@@ -38,6 +38,11 @@ pub enum WindowAction {
     Right,
     /// Fill the screen, below the menu bar and beside the Dock.
     Maximize,
+    /// Stand in the middle of the screen, taking up this much of its width and height in
+    /// hundredths, or as large as it is.
+    Center(Option<(u32, u32)>),
+    /// Cover the whole screen with the menu bar and the Dock gone (true), or leave that mode.
+    FullScreen(bool),
     /// Send the window to the Dock.
     Minimize,
     /// Close the window.

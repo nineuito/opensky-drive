@@ -170,6 +170,10 @@ impl Session {
                 self.is_sound_unanswered = false;
                 messages
             }
+            // Only the model has a voice here.
+            EngineInput::Say(text) => self.outgoing(EngineInput::Announce(format!(
+                "Say this to the person, word for word and nothing else: {text}"
+            ))),
             EngineInput::ClearAudio => {
                 // The speech that was cleared can never be answered.
                 self.is_sound_unanswered = false;
@@ -177,7 +181,7 @@ impl Session {
             }
             // The end of a session is not up to it.
             EngineInput::StartOver => Vec::new(),
-            EngineInput::Cancel => {
+            EngineInput::Cancel | EngineInput::Yield => {
                 self.is_reply_owed = false;
                 self.is_reply_owed_to_person = false;
                 // A reply that was requested but has not started cannot be cancelled yet.

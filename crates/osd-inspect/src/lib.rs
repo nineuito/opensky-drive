@@ -114,8 +114,10 @@ pub enum Placement {
 /// A change to the frontmost window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WindowChange {
-    /// Move and resize it to this frame.
+    /// Move and resize it to this frame. It leaves the full-screen mode first.
     Place(Frame),
+    /// Give it the whole screen, with the menu bar and the Dock gone (true), or end that.
+    FullScreen(bool),
     /// Send it to the Dock.
     Minimize,
     /// Close it.
@@ -131,6 +133,20 @@ pub fn placed(area: Frame, placement: Placement) -> Frame {
         Placement::RightHalf => Frame { x: area.x + half, width: area.width - half, ..area },
         Placement::Full => area,
     }
+}
+
+/// The frame of `window` in the middle of `area`, the part of the screen that the menu bar and the
+/// Dock leave free: `share` of its width and height, or as large as it is when it fits.
+pub fn centred(window: Frame, area: Frame, share: Option<(f64, f64)>) -> Frame {
+    let along = |place: f64, room: f64, size: f64| {
+        let size = size.min(room).round();
+        (place + ((room - size) / 2.0).round(), size)
+    };
+    let (width, height) =
+        share.map_or((window.width, window.height), |(x, y)| (area.width * x, area.height * y));
+    let (x, width) = along(area.x, area.width, width);
+    let (y, height) = along(area.y, area.height, height);
+    Frame { x, y, width, height }
 }
 
 /// The frame of `window` once it is moved from the usable part of one display, `from`, to that
@@ -314,6 +330,16 @@ mod tests {
         assert_eq!(left.x + left.width, right.x);
         assert_eq!(right.x + right.width, area.x + area.width);
         assert_eq!(placed(area, Placement::Full), area);
+    }
+
+    #[test]
+    fn a_window_in_the_middle_keeps_its_size_or_takes_its_share_and_always_fits() {
+        let area = Frame { x: 80.0, y: 25.0, width: 1000.0, height: 700.0 };
+        let window = Frame { x: 0.0, y: 0.0, width: 600.0, height: 900.0 };
+        let kept = Frame { x: 280.0, y: 25.0, width: 600.0, height: 700.0 };
+        assert_eq!(centred(window, area, None), kept);
+        let share = Frame { x: 280.0, y: 95.0, width: 600.0, height: 560.0 };
+        assert_eq!(centred(window, area, Some((0.6, 0.8))), share);
     }
 
     #[test]

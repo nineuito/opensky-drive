@@ -33,11 +33,22 @@ pub struct VoiceChoice {
     pub style: String,
 }
 
+/// Something to say, and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    /// One of the [`pieces`](crate::pieces::pieces) of a text.
+    pub piece: String,
+    /// The language it is written in.
+    pub language: Language,
+    /// The voice's style.
+    pub style: String,
+}
+
 struct Task {
     /// The number of stops when it was given: a later stop drops it.
     stops: u64,
     /// What to say, or `None` for the end of the reply.
-    piece: Option<String>,
+    line: Option<Line>,
 }
 
 /// The speaker at work on its own thread. Dropping it ends the thread.
@@ -59,10 +70,15 @@ impl Speaker {
         on_spoken: impl FnMut(Spoken) + Send + 'static,
     ) -> Result<Self, SpeechError> {
         let load = move || {
-            let voice = Voice::load(&choice.folder, &choice.style)?;
+            let mut voice = Voice::load(&choice.folder, &choice.style)?;
             // Run once, so that the first reply does not wait for it.
             voice.speak("Готово.", Language::Ukrainian)?;
-            Ok(move |piece: &str, language| voice.speak(piece, language))
+            Ok(move |line: &Line| {
+                if let Err(error) = voice.change_style(&line.style) {
+                    tracing::error!(%error, "the voice stays as it is");
+                }
+                voice.speak(&line.piece, line.language)
+            })
         };
         Self::start_with(load, on_spoken)
     }
@@ -74,7 +90,7 @@ impl Speaker {
         mut on_spoken: impl FnMut(Spoken) + Send + 'static,
     ) -> Result<Self, SpeechError>
     where
-        S: Fn(&str, Language) -> Result<Vec<f32>, SpeechError>,
+        S: FnMut(&Line) -> Result<Vec<f32>, SpeechError>,
     {
         let (tasks, queue) = mpsc::channel::<Task>();
         let (loaded, is_loaded) = mpsc::channel();
@@ -82,7 +98,7 @@ impl Speaker {
         let current = Arc::clone(&stops);
         let run = move || {
             raise_thread_priority();
-            let speak = match load() {
+            let mut speak = match load() {
                 Ok(speak) => speak,
                 Err(error) => {
                     // The other end waits for this message, so it is there to take it.
@@ -91,18 +107,16 @@ impl Speaker {
                 }
             };
             let _ = loaded.send(Ok(()));
-            let mut language = Language::default();
             for task in queue {
                 let is_stopped = || task.stops != current.load(Ordering::SeqCst);
                 if is_stopped() {
                     continue;
                 }
-                let Some(piece) = &task.piece else {
+                let Some(line) = &task.line else {
                     on_spoken(Spoken { sound: None, stops: task.stops });
                     continue;
                 };
-                language = Language::of(piece, language);
-                match speak(piece, language) {
+                match speak(line) {
                     Ok(sound) if !sound.is_empty() && !is_stopped() => {
                         on_spoken(Spoken { sound: Some(for_playback(&sound)), stops: task.stops });
                     }
@@ -120,9 +134,9 @@ impl Speaker {
         Ok(Self { tasks, stops })
     }
 
-    /// Says one piece after those before it.
-    pub fn say(&self, piece: String) {
-        self.queue(Some(piece));
+    /// Says one line after those before it.
+    pub fn say(&self, line: Line) {
+        self.queue(Some(line));
     }
 
     /// Ends the reply: a [`Spoken`] without sound follows its last one.
@@ -140,9 +154,9 @@ impl Speaker {
         spoken.stops != self.stops.load(Ordering::SeqCst)
     }
 
-    fn queue(&self, piece: Option<String>) {
+    fn queue(&self, line: Option<Line>) {
         // The thread ends only when the speaker is dropped.
-        let _ = self.tasks.send(Task { stops: self.stops.load(Ordering::SeqCst), piece });
+        let _ = self.tasks.send(Task { stops: self.stops.load(Ordering::SeqCst), line });
     }
 }
 
@@ -157,7 +171,7 @@ fn for_playback(sound: &[f32]) -> Vec<i16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PLAYBACK_RATE, Speaker, Spoken};
+    use super::{Line, PLAYBACK_RATE, Speaker, Spoken};
     use crate::SpeechError;
     use crate::language::Language;
     use std::sync::mpsc;
@@ -169,9 +183,9 @@ mod tests {
     /// word through `is_allowed` before each piece.
     fn hummer(is_allowed: mpsc::Receiver<()>) -> Result<(Speaker, mpsc::Receiver<Spoken>), SpeechError> {
         let (sender, spoken) = mpsc::channel();
-        let hum = move |piece: &str, _: Language| {
+        let hum = move |line: &Line| {
             let _ = is_allowed.recv_timeout(PATIENCE);
-            Ok(vec![0.5; piece.chars().count() * 4_410])
+            Ok(vec![0.5; line.piece.chars().count() * 4_410])
         };
         let speaker = Speaker::start_with(
             move || Ok(hum),
@@ -180,6 +194,10 @@ mod tests {
             },
         )?;
         Ok((speaker, spoken))
+    }
+
+    fn line(piece: &str) -> Line {
+        Line { piece: piece.to_owned(), language: Language::Ukrainian, style: "F1".to_owned() }
     }
 
     /// The seconds of the next sound handed over, or `None` at the end of the reply.
@@ -192,8 +210,8 @@ mod tests {
     fn pieces_are_spoken_in_order_and_then_the_reply_ends() -> Result<(), SpeechError> {
         let (allow, is_allowed) = mpsc::channel();
         let (speaker, spoken) = hummer(is_allowed)?;
-        speaker.say("один".to_owned());
-        speaker.say("двадцять".to_owned());
+        speaker.say(line("один"));
+        speaker.say(line("двадцять"));
         speaker.finish();
         let _ = (allow.send(()), allow.send(()));
         assert_eq!(next(&spoken), Ok(Some(0.4)));
@@ -206,12 +224,12 @@ mod tests {
     fn a_stop_drops_what_was_not_handed_over() -> Result<(), SpeechError> {
         let (allow, is_allowed) = mpsc::channel();
         let (speaker, spoken) = hummer(is_allowed)?;
-        speaker.say("один".to_owned());
-        speaker.say("два".to_owned());
+        speaker.say(line("один"));
+        speaker.say(line("два"));
         speaker.finish();
         std::thread::sleep(Duration::from_millis(50));
         speaker.stop();
-        speaker.say("п'ять".to_owned());
+        speaker.say(line("п'ять"));
         speaker.finish();
         let _ = (allow.send(()), allow.send(()));
         assert_eq!(next(&spoken), Ok(Some(0.5)));
@@ -223,7 +241,7 @@ mod tests {
     fn what_was_handed_over_before_a_stop_is_known_to_be_stale() -> Result<(), SpeechError> {
         let (allow, is_allowed) = mpsc::channel();
         let (speaker, spoken) = hummer(is_allowed)?;
-        speaker.say("один".to_owned());
+        speaker.say(line("один"));
         let _ = allow.send(());
         let early = spoken.recv_timeout(PATIENCE).ok();
         assert_eq!(early.as_ref().map(|early| speaker.is_stale(early)), Some(false));
@@ -236,7 +254,7 @@ mod tests {
     fn a_voice_that_cannot_be_loaded_is_an_error() {
         let failure = SpeechError::ModelMissing("voice".into());
         let expected = failure.clone();
-        let load = move || Err::<fn(&str, Language) -> Result<Vec<f32>, SpeechError>, _>(failure);
+        let load = move || Err::<fn(&Line) -> Result<Vec<f32>, SpeechError>, _>(failure);
         let speaker = Speaker::start_with(load, |_| {});
         assert_eq!(speaker.err(), Some(expected));
     }

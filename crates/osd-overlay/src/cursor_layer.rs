@@ -230,6 +230,13 @@ impl CursorLayer {
         &self.trail_group
     }
 
+    /// Puts the middle of the wing, where its signs turn, at `centre`.
+    pub fn centre_on(&mut self, centre: CGPoint) {
+        let (x, y) = cursor::wing_centre();
+        let tip = CGPoint::new(centre.x + (1.0 - x) * WING_WIDTH, centre.y + (WING_ASPECT - y) * WING_WIDTH);
+        self.move_to(tip);
+    }
+
     /// Glides the tip to `target`, in overlay points. A long move is a flight: the wing turns
     /// to lead with its tip and leaves a fading trail.
     pub fn move_to(&mut self, target: CGPoint) {
@@ -515,20 +522,20 @@ impl CursorLayer {
     }
 }
 
-const LONG_FACET: (u8, u8, u8) = (47, 123, 255);
-const SHORT_FACET: (u8, u8, u8) = (185, 217, 255);
-const WHITE: (u8, u8, u8) = (255, 255, 255);
+pub(crate) const LONG_FACET: (u8, u8, u8) = (47, 123, 255);
+pub(crate) const SHORT_FACET: (u8, u8, u8) = (185, 217, 255);
+pub(crate) const WHITE: (u8, u8, u8) = (255, 255, 255);
 const BLACK: (u8, u8, u8) = (0, 0, 0);
 /// A deep navy for the rim: darker than the long facet, softer than black.
-const DEEP_RIM: (u8, u8, u8) = (10, 24, 64);
+pub(crate) const DEEP_RIM: (u8, u8, u8) = (10, 24, 64);
 
-fn color((red, green, blue): (u8, u8, u8), alpha: CGFloat) -> CFRetained<CGColor> {
+pub(crate) fn color((red, green, blue): (u8, u8, u8), alpha: CGFloat) -> CFRetained<CGColor> {
     let channel = |value: u8| CGFloat::from(value) / 255.0;
     CGColor::new_srgb(channel(red), channel(green), channel(blue), alpha)
 }
 
 /// Runs `change` without the half-second fade Core Animation adds to property changes.
-fn without_actions(change: impl FnOnce()) {
+pub(crate) fn without_actions(change: impl FnOnce()) {
     CATransaction::begin();
     CATransaction::setDisableActions(true);
     change();

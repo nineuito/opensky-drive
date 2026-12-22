@@ -20,7 +20,7 @@ const IGNORE_CLICKS_FOR: Duration = Duration::from_millis(400);
 /// The chip's size in points.
 const WIDTH: f64 = 460.0;
 const HEIGHT: f64 = 92.0;
-/// Space between the top of the usable screen and the chip.
+/// Space between the chip and what is above it: the menu bar or the bar.
 const TOP_GAP: f64 = 12.0;
 
 /// What the buttons need: where to send the answer and when the chip appeared.
@@ -145,11 +145,15 @@ impl ConfirmChip {
         state.answer.replace(Some(answer));
         state.shown_at.set(Some(Instant::now()));
         self.set_text(text);
-        // The main display may have changed since the last question.
+        self.settle();
+        self.panel.orderFrontRegardless();
+    }
+
+    /// Puts the chip where it belongs now: the main display or the bar may have changed.
+    pub fn settle(&self) {
         if let Some(origin) = place(self.panel.mtm()) {
             self.panel.setFrameOrigin(origin);
         }
-        self.panel.orderFrontRegardless();
     }
 
     /// Changes the text, for the countdown.
@@ -172,11 +176,13 @@ impl ConfirmChip {
     }
 }
 
-/// Where the chip's lower left corner goes: at the top of the main display, in the middle.
+/// Where the chip's lower left corner goes: at the top of the main display, in the middle, and
+/// under the bar if that is there.
 fn place(mtm: MainThreadMarker) -> Option<CGPoint> {
-    let usable = NSScreen::screens(mtm).firstObject()?.visibleFrame();
-    Some(CGPoint::new(
-        usable.origin.x + (usable.size.width - WIDTH) / 2.0,
-        usable.origin.y + usable.size.height - HEIGHT - TOP_GAP,
-    ))
+    let screen = NSScreen::screens(mtm).firstObject()?;
+    let (whole, usable) = (screen.frame(), screen.visibleFrame());
+    let x = usable.origin.x + (usable.size.width - WIDTH) / 2.0;
+    let under_menu_bar = usable.origin.y + usable.size.height;
+    let under_bar = whole.origin.y + whole.size.height - crate::handle::bar_reach(x, x + WIDTH);
+    Some(CGPoint::new(x, under_menu_bar.min(under_bar) - TOP_GAP - HEIGHT))
 }

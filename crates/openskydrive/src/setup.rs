@@ -38,7 +38,7 @@ const CHOOSE_BRAIN: &str = "Choose Who Answers…";
 const PERMISSIONS_PERIOD: Duration = Duration::from_secs(2);
 
 /// Said once, when setup is done.
-const READY_TEXT: &str = "It is listening now: just say what you need. Look for “◉ OSD” in the menu bar to stop it or quit.\n\nPress Escape twice at any time to stop what it is doing.";
+const READY_TEXT: &str = "It is listening now: just say what you need. The bar at the top of the screen shows what it hears and does. In it, the wing opens a field to write in, the gear opens the settings and the cross closes the app. Saying \"goodbye\" closes it too.\n\nPress Escape twice at any time to stop what it is doing.";
 
 /// A permission a session needs that is not granted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,7 +254,7 @@ pub(crate) fn open_address(address: &str) {
 
 /// Gives the app an Edit menu. Without one, Command-V does nothing in a text field, because
 /// the shortcut belongs to the menu item.
-fn install_edit_menu(mtm: MainThreadMarker, app: &NSApplication) {
+pub(crate) fn install_edit_menu(mtm: MainThreadMarker, app: &NSApplication) {
     let item = |title: &NSString, action, key: &NSString| {
         // SAFETY: a standard initialiser with a valid title, a selector of the first
         // responder (no target is set) and a key equivalent.
@@ -275,6 +275,7 @@ fn install_edit_menu(mtm: MainThreadMarker, app: &NSApplication) {
     let quit = item(ns_string!("Quit OpenSkyDrive"), sel!(terminate:), ns_string!("q"));
     quit.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
     app_menu.addItem(&quit);
+    app_menu.addItem(&item(ns_string!("Close Window"), sel!(performClose:), ns_string!("w")));
     let app_item = NSMenuItem::new(mtm);
     app_item.setSubmenu(Some(&app_menu));
 

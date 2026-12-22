@@ -133,9 +133,30 @@ const OPEN_POLL: Duration = Duration::from_millis(20);
 /// # Errors
 /// Returns a message for the model when the window could not be changed.
 pub fn arrange_window(action: WindowAction, displays: &Displays) -> Result<String, String> {
-    use osd_inspect::{Placement, WindowChange, carried, placed};
+    use osd_inspect::{Placement, WindowChange, carried, centred, placed};
     let place = |placement| WindowChange::Place(placed(displays.with_front_window().usable(), placement));
+    let is_full_screen = || osd_inspect::macos::is_front_window_full_screen().unwrap_or(false);
     let (change, done) = match action {
+        WindowAction::Maximize if is_full_screen() => {
+            return Ok("The window has the whole screen already.".to_owned());
+        }
+        WindowAction::Center(share) => {
+            if is_full_screen() {
+                // Its size outside that mode is known once it has left it.
+                osd_inspect::macos::change_frontmost_window(WindowChange::FullScreen(false))
+                    .map_err(|error| error.to_string())?;
+            }
+            let window = osd_inspect::macos::front_window_frame().map_err(|error| error.to_string())?;
+            let share = share.map(|(x, y)| (f64::from(x) / 100.0, f64::from(y) / 100.0));
+            let frame = centred(window, displays.holding(window).usable(), share);
+            (WindowChange::Place(frame), "The window is in the middle of the screen.")
+        }
+        WindowAction::FullScreen(true) => {
+            (WindowChange::FullScreen(true), "The window has the whole screen, without the menu bar.")
+        }
+        WindowAction::FullScreen(false) => {
+            (WindowChange::FullScreen(false), "The window is an ordinary one again.")
+        }
         WindowAction::Left => (place(Placement::LeftHalf), "The window fills the left half of the screen."),
         WindowAction::Right => {
             (place(Placement::RightHalf), "The window fills the right half of the screen.")
@@ -226,7 +247,7 @@ fn wait_for_window() {
 /// As [`open_in_usual_app`].
 pub fn open_address(address: &str, should_stop: impl Fn() -> Result<(), String>) -> Result<String, String> {
     let browser = osd_inspect::macos::default_browser_id(address);
-    open_in_usual_app(address.as_ref(), browser, "web page", should_stop)
+    open_in_usual_app(address.as_ref(), browser, "web page", crate::batch::is_page_in_front, should_stop)
 }
 
 /// Opens the document or folder at `path` in its usual app and waits for it as
@@ -240,13 +261,13 @@ pub fn open_path(path: &str, should_stop: impl Fn() -> Result<(), String>) -> Re
     let file = crate::documents::openable(path, home.as_deref(), osd_inspect::macos::is_package)?;
     let app = osd_inspect::macos::default_app_id(&file);
     let thing = if file.is_dir() { "folder" } else { "file" };
-    open_in_usual_app(file.as_os_str(), app, thing, should_stop)
+    open_in_usual_app(file.as_os_str(), app, thing, crate::batch::is_file_in_front, should_stop)
 }
 
 /// Hands `target` to the system's open tool. The tool returns before the app (`app` is the
-/// usual one) comes forward, so this waits up to [`ADDRESS_FRONT_WAIT`] for it to be in front
-/// (see [`crate::batch::is_page_in_front`]), checking `should_stop` as it goes. `thing` is what
-/// the model is told was opened.
+/// usual one) comes forward, so this waits up to [`ADDRESS_FRONT_WAIT`] for it to be in front,
+/// checking `should_stop` as it goes. `is_in_front` tells that from the usual app, the one in
+/// front before and the one in front now. `thing` is what the model is told was opened.
 ///
 /// # Errors
 /// Returns a description when the system's open tool fails, when nothing came forward in
@@ -255,6 +276,7 @@ fn open_in_usual_app(
     target: &std::ffi::OsStr,
     app: Option<String>,
     thing: &str,
+    is_in_front: fn(Option<&str>, Option<&str>, Option<&str>) -> bool,
     should_stop: impl Fn() -> Result<(), String>,
 ) -> Result<String, String> {
     should_stop()?;
@@ -277,7 +299,7 @@ fn open_in_usual_app(
         let now = osd_inspect::macos::frontmost_app();
         let front = now.as_ref().and_then(|app| app.bundle_id.as_deref());
         let name = now.as_ref().map_or_else(|| "unknown".to_owned(), |app| app.name.clone());
-        if crate::batch::is_page_in_front(app.as_deref(), before.as_deref(), front) {
+        if is_in_front(app.as_deref(), before.as_deref(), front) {
             return Ok(name);
         }
         if std::time::Instant::now() >= deadline {
@@ -293,14 +315,23 @@ fn open_in_usual_app(
 /// waits, since a browser that is not running starts the same way.
 pub const ADDRESS_FRONT_WAIT: Duration = OPEN_TIMEOUT;
 
-/// Refuses to go on while an app that holds secrets is frontmost.
+/// The number of this process, as windows and apps name theirs.
+fn own_process() -> i32 {
+    i32::try_from(std::process::id()).unwrap_or(i32::MAX)
+}
+
+/// Refuses to go on while an app that holds secrets is frontmost, or this one is with a window of
+/// its own.
 ///
 /// # Errors
-/// Returns [`InputError::ProtectedApp`] naming the app.
+/// Returns [`InputError::ProtectedApp`] naming the app, or says that it is this one.
 pub fn refuse_protected_app() -> Result<(), InputError> {
     match osd_inspect::macos::frontmost_app() {
         Some(app) if crate::batch::is_protected_app(app.bundle_id.as_deref()) => {
             Err(InputError::ProtectedApp(app.name))
+        }
+        Some(app) if app.process_id == own_process() => {
+            Err(InputError::Other(crate::batch::OWN_WINDOW.to_owned()))
         }
         _ => Ok(()),
     }
@@ -433,8 +464,11 @@ pub fn refuse_protected_window(places: &[ScreenPoint]) -> Result<(), InputError>
             "macOS did not say which windows are on screen, so the pointer was not used".to_owned(),
         )
     })?;
-    let own_process = i32::try_from(std::process::id()).unwrap_or(i32::MAX);
+    let own_process = own_process();
     for place in places {
+        if osd_input::is_window_of_under(own_process, *place, &windows) {
+            return Err(InputError::Other(crate::batch::OWN_WINDOW.to_owned()));
+        }
         for owner in osd_input::owners_under(*place, &windows, own_process) {
             let app = osd_inspect::macos::running_app(owner);
             if let Some(app) = app.filter(|app| crate::batch::is_protected_app(app.bundle_id.as_deref())) {
