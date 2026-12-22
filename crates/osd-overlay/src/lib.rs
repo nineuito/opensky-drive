@@ -2,7 +2,8 @@
 //!
 //! [`Scene`] is the platform-independent bookkeeping. On macOS, [`install`] creates the
 //! click-through window on the main thread and returns an [`OverlayHandle`] that any thread can
-//! use to draw.
+//! use to draw. Displays besides the main one get a window each with
+//! [`OverlayHandle::set_displays`].
 
 pub mod caption;
 pub mod chip_text;
@@ -14,18 +15,22 @@ mod confirm;
 #[cfg(target_os = "macos")]
 mod cursor_layer;
 #[cfg(target_os = "macos")]
+mod desktop;
+#[cfg(target_os = "macos")]
 mod window;
 
 pub use cursor::Mood;
 pub use scene::{Scene, SceneChange, ShapeKey};
 
 #[cfg(target_os = "macos")]
+pub use desktop::DisplayArea;
+#[cfg(target_os = "macos")]
 pub use handle::{OverlayHandle, install};
 
 #[cfg(target_os = "macos")]
 mod handle {
     use crate::cursor::Mood;
-    use crate::window::OverlayWindow;
+    use crate::desktop::{DesktopOverlay, DisplayArea};
     use dispatch2::DispatchQueue;
     use objc2::MainThreadMarker;
     use objc2_core_foundation::CGSize;
@@ -46,19 +51,19 @@ mod handle {
 
     thread_local! {
         /// The overlay lives on the main thread, where AppKit requires windows to be used.
-        static OVERLAY: RefCell<Option<OverlayWindow>> = const { RefCell::new(None) };
+        static OVERLAY: RefCell<Option<DesktopOverlay>> = const { RefCell::new(None) };
         /// The confirm chip, made the first time it is needed.
         static CHIP: RefCell<Option<crate::confirm::ConfirmChip>> = const { RefCell::new(None) };
     }
 
-    /// Creates the overlay window on the main thread and shows it.
+    /// Creates the overlay window over the main display on the main thread and shows it.
     ///
     /// `points_per_pixel` is how many screen points one picture pixel covers. Returns `None`
     /// when there is no screen to draw on.
     pub fn install(mtm: MainThreadMarker, points_per_pixel: f64) -> Option<OverlayHandle> {
-        let window = OverlayWindow::new(mtm, points_per_pixel)?;
-        let window_number = window.window_number();
-        OVERLAY.with(|overlay| overlay.replace(Some(window)));
+        let desktop = DesktopOverlay::new(mtm, points_per_pixel)?;
+        let window_number = desktop.window_number();
+        OVERLAY.with(|overlay| overlay.replace(Some(desktop)));
         Some(OverlayHandle { window_number })
     }
 
@@ -76,6 +81,12 @@ mod handle {
             self.window_number
         }
 
+        /// Draws on these displays from now on, the main one among them. Those that stay as
+        /// they are keep their drawings.
+        pub fn set_displays(&self, areas: Vec<DisplayArea>) {
+            Self::on_main(move |overlay| overlay.set_displays(&areas));
+        }
+
         /// Applies a drawing command. Commands that are not annotations are ignored.
         pub fn apply(&self, command: Command) {
             Self::on_main(move |overlay| overlay.apply(&command));
@@ -88,12 +99,12 @@ mod handle {
 
         /// Takes the agent cursor off the screen until it is next given a position.
         pub fn hide_cursor(&self) {
-            Self::on_main(OverlayWindow::hide_cursor);
+            Self::on_main(DesktopOverlay::hide_cursor);
         }
 
         /// Shows a click where the agent cursor is.
         pub fn click_cursor(&self) {
-            Self::on_main(OverlayWindow::click_cursor);
+            Self::on_main(DesktopOverlay::click_cursor);
         }
 
         /// Shows on the agent cursor what the assistant is doing.
@@ -110,7 +121,7 @@ mod handle {
         /// Shows a line about the running task in a pill at the top of the screen; `None`
         /// takes it away. Drawings and `clear` leave it alone.
         pub fn set_hud(&self, line: Option<String>) {
-            Self::on_main(move |overlay| overlay.set_hud(line.as_deref()));
+            Self::on_main(move |overlay| overlay.set_hud(line));
         }
 
         /// Shows an arc around the agent cursor that fills as `done` of `total` steps are
@@ -125,13 +136,14 @@ mod handle {
             Self::on_main(move |overlay| overlay.set_cursor_enabled(is_enabled));
         }
 
-        /// Lets screen recordings see the drawings. The caller must then keep this app's
-        /// windows out of the pictures it takes for the model.
+        /// Lets screen recordings see the drawings and the confirm chip. The caller must then
+        /// keep this app's windows out of the pictures it takes for the model.
         pub fn set_visible_in_recordings(&self, is_visible: bool) {
             Self::on_main(move |overlay| overlay.set_visible_in_recordings(is_visible));
+            Self::on_chip(move |chip| chip.set_visible_in_recordings(is_visible));
         }
 
-        /// Updates how many screen points one picture pixel covers.
+        /// Updates how many screen points one pixel of the main display's picture covers.
         pub fn set_points_per_pixel(&self, points_per_pixel: f64) {
             Self::on_main(move |overlay| overlay.set_points_per_pixel(points_per_pixel));
         }
@@ -242,10 +254,10 @@ mod handle {
             });
         }
 
-        fn on_main(work: impl FnOnce(&mut OverlayWindow) + Send + 'static) {
+        fn on_main(work: impl FnOnce(&mut DesktopOverlay) + Send + 'static) {
             DispatchQueue::main().exec_async(move || {
                 OVERLAY.with(|overlay| match overlay.borrow_mut().as_mut() {
-                    Some(window) => work(window),
+                    Some(overlay) => work(overlay),
                     None => tracing::warn!("overlay command dropped: the overlay is not installed"),
                 });
             });

@@ -64,8 +64,9 @@ pub enum SessionEnd {
     InputsClosed,
     /// The service closed the connection.
     ServerClosed,
-    /// The configured session length was reached.
-    TimeLimit,
+    /// It is time for a new one: the configured session length was reached, or
+    /// [`EngineInput::StartOver`] asked for it.
+    Renewal,
 }
 
 /// Runs one session until `inputs` closes or the connection ends.
@@ -181,11 +182,12 @@ where
                 is_renewal_due = true;
                 Vec::new()
             }
-            () = &mut hard_limit, if is_ready => break SessionEnd::TimeLimit,
+            () = &mut hard_limit, if is_ready => break SessionEnd::Renewal,
             () = &mut ready_deadline, if !is_ready => {
                 return Err(EngineError::Connection("the service did not accept the session in time".to_owned()));
             }
             input = inputs.recv() => match input {
+                Some(EngineInput::StartOver) => break SessionEnd::Renewal,
                 Some(input) => session.outgoing(input),
                 None => break SessionEnd::InputsClosed,
             },
@@ -217,7 +219,7 @@ where
         // Renewing in the middle of a reply or a batch would cut it off, and a session that never
         // became ready must hit the setup deadline instead of triggering a zero-delay reconnect.
         if is_renewal_due && is_ready && !session.is_busy() {
-            break SessionEnd::TimeLimit;
+            break SessionEnd::Renewal;
         }
     };
     // Closing is a courtesy; the session is over either way.
@@ -370,7 +372,7 @@ mod tests {
             &mut on_event,
         )
         .await;
-        assert_eq!(end.ok(), Some(SessionEnd::TimeLimit));
+        assert_eq!(end.ok(), Some(SessionEnd::Renewal));
     }
 
     #[tokio::test]

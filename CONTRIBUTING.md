@@ -12,6 +12,7 @@ You need macOS 14 or later, the Xcode command line tools and a stable Rust toolc
 cargo test --workspace                      # hermetic: no network, no input, no permissions
 cargo clippy --workspace --all-targets
 cargo fmt --all
+scripts/signing-identity.sh                 # once: rebuilt apps keep their permissions
 scripts/bundle.sh                           # builds target/OpenSkyDrive.app
 scripts/osd doctor --request                # grant the permissions to the app
 ```

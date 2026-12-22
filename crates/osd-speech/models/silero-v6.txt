@@ -1,0 +1,5 @@
+2141be60ea0adf7acb1232fbcfaffb2be308ae02e6672d3762aedf36611ea9fd 243 silero-vad-unified-v6.0.0.mlmodelc/analytics/coremldata.bin
+f460dcdf796b19c04bc38ab6e69601831f634e5e74d499487f0c8fe17ca12f0f 593 silero-vad-unified-v6.0.0.mlmodelc/coremldata.bin
+282b1b788b5d4d66d6a70d468464a7ada71d2469a8705526b741fd9ab841295a 3232 silero-vad-unified-v6.0.0.mlmodelc/metadata.json
+79eea23c368f3e7edf85af798a953f5b0910e4b08ff48e55fff8545dd05fd047 25126 silero-vad-unified-v6.0.0.mlmodelc/model.mil
+853cf34740d3f5061f977ebe2976f7c921b064261c9c4753b3a1196f2dba42b4 882304 silero-vad-unified-v6.0.0.mlmodelc/weights/weight.bin

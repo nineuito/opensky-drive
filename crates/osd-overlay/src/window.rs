@@ -1,4 +1,5 @@
-//! The transparent, click-through window that annotations and the agent cursor are drawn in.
+//! The transparent, click-through window that annotations and the agent cursor are drawn in,
+//! over one display.
 //!
 //! Each annotation is one Core Animation layer, so drawing is composited by the system and
 //! strokes can animate on without any per-frame work here.
@@ -10,8 +11,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep, NSColor, NSScreen, NSScreenSaverWindowLevel,
-    NSWindow, NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
+    NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep, NSColor, NSScreenSaverWindowLevel, NSWindow,
+    NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -55,14 +56,11 @@ pub struct OverlayWindow {
 }
 
 impl OverlayWindow {
-    /// Creates the overlay over the primary display and shows it.
+    /// Creates the overlay over the display that covers `frame`, in AppKit's coordinates, and
+    /// shows it.
     ///
-    /// Returns `None` when there is no screen to draw on.
-    pub fn new(mtm: MainThreadMarker, points_per_pixel: f64) -> Option<Self> {
-        // The first screen is the primary display, the same one input coordinates are mapped
-        // to. `mainScreen` would follow keyboard focus to another display.
-        let screen = NSScreen::screens(mtm).firstObject()?;
-        let frame = screen.frame();
+    /// Returns `None` when it cannot be drawn in.
+    pub fn new(mtm: MainThreadMarker, frame: CGRect, points_per_pixel: f64) -> Option<Self> {
         // SAFETY: called on the main thread with a valid frame; these are the designated
         // initializer's ordinary arguments.
         let window = unsafe {
@@ -127,6 +125,11 @@ impl OverlayWindow {
     pub fn set_visible_in_recordings(&mut self, is_visible: bool) {
         let sharing = if is_visible { NSWindowSharingType::ReadOnly } else { NSWindowSharingType::None };
         self.window.setSharingType(sharing);
+    }
+
+    /// Where the window lies, in AppKit's coordinates.
+    pub fn frame(&self) -> CGRect {
+        self.window.frame()
     }
 
     /// The window number, used to keep the overlay out of screen captures.
@@ -302,6 +305,7 @@ impl OverlayWindow {
 
     /// Converts picture pixels (origin top-left) to overlay points (origin bottom-left).
     fn to_overlay(&self, point: Point) -> CGPoint {
+        let point = point.in_picture();
         CGPoint::new(point.x * self.points_per_pixel, self.height - point.y * self.points_per_pixel)
     }
 
@@ -420,6 +424,13 @@ impl OverlayWindow {
         text_layer.setFrame(CGRect::new(CGPoint::new(LABEL_PADDING, LABEL_PADDING), text_size));
         container.addSublayer(&text_layer);
         container
+    }
+}
+
+impl Drop for OverlayWindow {
+    fn drop(&mut self) {
+        // AppKit keeps a window that is on screen alive until it is closed.
+        self.window.close();
     }
 }
 

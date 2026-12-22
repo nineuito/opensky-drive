@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The app's folder, relative to the home folder.
 const FOLDER: &str = "Library/Application Support/OpenSkyDrive";
 
-/// The setting file `name`, or `None` when the home folder is unknown.
-fn path(name: &str) -> Option<PathBuf> {
+/// What the app keeps under `name`, a setting file or a folder, or `None` when the home folder
+/// is unknown.
+pub fn path(name: &str) -> Option<PathBuf> {
     path_in(std::env::var_os("HOME").as_deref(), name)
 }
 
@@ -89,16 +90,17 @@ pub(crate) fn write_current_at(path: &Path, current: impl FnOnce() -> String) ->
     written
 }
 
-/// Writes `text` to a new file at `path`, replacing a stale one left by an earlier failed
-/// write; a symlink there is removed, not followed.
+/// Writes `text` to a new file at `path` that only the person can read, replacing a stale one
+/// left by an earlier failed write; a symlink there is removed, not followed.
 fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()
 }
@@ -133,6 +135,16 @@ pub(crate) mod tests {
         assert_eq!(read_at(&file).as_deref(), Some("off\n"));
         write_at(&file, "").expect("overwritten");
         assert_eq!(read_at(&file).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn only_the_person_can_read_what_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = TempHome::new("private");
+        let file = home.0.join("phone-key");
+        write_at(&file, "secret").expect("written");
+        let mode = std::fs::metadata(&file).expect("a file").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

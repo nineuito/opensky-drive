@@ -1,8 +1,8 @@
 //! What the API use costs: the tokens each answer reports, priced by model.
 //!
-//! The prices are OpenAI's list prices in US dollars, taken from the model pages of the API
-//! documentation in [`PRICES_CHECKED`]. They are an estimate, not the bill: discounts, taxes
-//! and later price changes are not known here.
+//! The prices are the list prices of OpenAI and Anthropic in US dollars, taken from the model
+//! pages of their API documentation in [`PRICES_CHECKED`]. They are an estimate, not the bill:
+//! discounts, taxes and later price changes are not known here.
 
 use crate::protocol::{TranscriptionUsage, Usage as ReplyUsage};
 use serde_json::Value;
@@ -14,6 +14,9 @@ pub const PRICES_CHECKED: &str = "2026-12";
 
 /// The model that writes down what the person says.
 pub const TRANSCRIPTION_MODEL: &str = "gpt-4o-mini-transcribe";
+
+/// A longer prompt, in tokens, costs five times as much with Claude Haiku 5.5.
+const LONG_HAIKU_PROMPT: u64 = 100_000;
 
 /// Tokens used by one request, as the service reported them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +45,8 @@ pub struct TextUsage {
 struct ReplyPrices {
     text_in: f64,
     cached_text_in: f64,
+    kept_for_minutes_in: f64,
+    kept_for_an_hour_in: f64,
     audio_in: f64,
     cached_audio_in: f64,
     image_in: f64,
@@ -57,16 +62,47 @@ struct TextPrices {
     output: f64,
 }
 
-fn reply_prices(model: &str) -> Option<ReplyPrices> {
+/// The prices of a reply to a prompt of `input` tokens.
+fn reply_prices(model: &str, input: u64) -> Option<ReplyPrices> {
+    if let Some(prices) = claude_prices(model, input) {
+        return Some(prices);
+    }
     is_model(model, "gpt-realtime-2.1").then_some(ReplyPrices {
         text_in: 4.0,
         cached_text_in: 0.4,
+        kept_for_minutes_in: 4.0,
+        kept_for_an_hour_in: 4.0,
         audio_in: 32.0,
         cached_audio_in: 0.4,
         image_in: 5.0,
         cached_image_in: 0.5,
         text_out: 24.0,
         audio_out: 64.0,
+    })
+}
+
+/// Claude counts pictures as text, and it neither hears nor speaks.
+fn claude_prices(model: &str, input: u64) -> Option<ReplyPrices> {
+    let (read, read_from_cache, written) = if is_model(model, "claude-haiku-5-5") {
+        if input > LONG_HAIKU_PROMPT { (0.5, 0.05, 2.5) } else { (0.1, 0.01, 0.5) }
+    } else if is_model(model, "claude-sonnet-5-6") {
+        (2.0, 0.1, 10.0)
+    } else if is_model(model, "claude-opus-5-6") {
+        (4.0, 0.2, 20.0)
+    } else {
+        return None;
+    };
+    Some(ReplyPrices {
+        text_in: read,
+        cached_text_in: read_from_cache,
+        kept_for_minutes_in: read * 1.25,
+        kept_for_an_hour_in: read * 2.0,
+        audio_in: 0.0,
+        cached_audio_in: 0.0,
+        image_in: read,
+        cached_image_in: read_from_cache,
+        text_out: written,
+        audio_out: 0.0,
     })
 }
 
@@ -89,15 +125,18 @@ pub fn price(model: &str, usage: &Usage) -> Option<f64> {
     let per_million = |tokens: u64, price: f64| tokens as f64 * price / 1_000_000.0;
     match *usage {
         Usage::Reply(reply) => {
-            let prices = reply_prices(model)?;
+            let prices = reply_prices(model, reply.input)?;
             let d = reply.details;
             // Without details the reply cannot be split by kind, so it is not priced.
             if d == crate::protocol::UsageDetails::default() && reply.input + reply.output > 0 {
                 return None;
             }
+            let special = d.cached_text_in + d.kept_for_minutes_in + d.kept_for_an_hour_in;
             Some(
-                per_million(d.text_in.saturating_sub(d.cached_text_in), prices.text_in)
+                per_million(d.text_in.saturating_sub(special), prices.text_in)
                     + per_million(d.cached_text_in, prices.cached_text_in)
+                    + per_million(d.kept_for_minutes_in, prices.kept_for_minutes_in)
+                    + per_million(d.kept_for_an_hour_in, prices.kept_for_an_hour_in)
                     + per_million(d.audio_in.saturating_sub(d.cached_audio_in), prices.audio_in)
                     + per_million(d.cached_audio_in, prices.cached_audio_in)
                     + per_million(d.image_in.saturating_sub(d.cached_image_in), prices.image_in)
@@ -200,6 +239,29 @@ mod tests {
         let expected = 2.0 + 0.2 + 3.2 + 0.5 + 0.05 + 0.24 + 3.2;
         let cost = price("gpt-realtime-2.1", &Usage::Reply(usage)).expect("priced");
         assert!((cost - expected).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn a_claude_reply_is_priced_by_what_was_kept_and_by_the_length_of_the_prompt() {
+        let cost = |details: UsageDetails| {
+            let reply = ReplyUsage { input: details.text_in, output: details.text_out, details };
+            price("claude-haiku-5-5", &Usage::Reply(reply)).expect("priced")
+        };
+        // 3k new at $0.10, 40k read back at $0.01, 5k kept for minutes at $0.125 and 2k for an
+        // hour at $0.20, 1k out at $0.50.
+        let short = cost(UsageDetails {
+            text_in: 50_000,
+            cached_text_in: 40_000,
+            kept_for_minutes_in: 5_000,
+            kept_for_an_hour_in: 2_000,
+            text_out: 1_000,
+            ..UsageDetails::default()
+        });
+        let expected = (0.3 + 0.4 + 0.625 + 0.4 + 0.5) / 1_000.0;
+        assert!((short - expected).abs() < 1e-9, "{short}");
+        let prompt = |tokens| UsageDetails { text_in: tokens, ..UsageDetails::default() };
+        assert!((cost(prompt(100_000)) - 0.01).abs() < 1e-9);
+        assert!((cost(prompt(200_000)) - 0.1).abs() < 1e-9, "long prompts cost five times as much");
     }
 
     #[test]

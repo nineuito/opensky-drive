@@ -5,7 +5,10 @@
 //! platform independent, so it can be tested anywhere.
 //!
 //! Coordinates are pixels in the picture the model was last shown, with the
-//! origin at the top-left corner.
+//! origin at the top-left corner. With several displays there is a picture of
+//! each: positions are on the main one, or on the one named by a line such as
+//! `on display 2` before them. A position can also carry the number itself:
+//! `2:640,360`.
 //!
 //! ```
 //! use osd_command::{parse_line, Command, MouseButton};
@@ -20,6 +23,8 @@ pub mod grid;
 mod key;
 mod parse;
 pub mod web_address;
+
+use std::fmt;
 
 pub use color::Color;
 pub use draw::{Shape, ShapeKind, Style};
@@ -37,11 +42,13 @@ pub enum WindowAction {
     Minimize,
     /// Close the window.
     Close,
+    /// Move it to the display with this number.
+    ToDisplay(u32),
 }
 
 pub use parse::{
     MAX_ELEMENT_TEXT_CHARS, MAX_KEY_PRESSES, MAX_TARGETS, MAX_WAIT_TEXT_CHARS, ParseError, parse_batch,
-    parse_line,
+    parse_line, parse_line_on,
 };
 
 /// What a `wait` line waits for.
@@ -58,7 +65,19 @@ pub enum WaitCondition {
     Text(String),
 }
 
+/// How far apart the pictures of two displays lie, in picture pixels: further than any
+/// picture is wide and any number in a command is large.
+const DISPLAY_STRIDE: f64 = 1_000_000.0;
+/// The number of the main display.
+pub const MAIN_DISPLAY: u32 = 1;
+/// The highest number a display can have.
+pub const MAX_DISPLAYS: u32 = 9;
+
 /// A point in picture pixels, origin top-left.
+///
+/// The pictures of several displays lie side by side in one plane, so a point says both which
+/// display it is on and where in the picture of that display. The main display is number 1 and
+/// comes first: a point on it is simply a position in its picture.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {
     /// Horizontal position in picture pixels.
@@ -71,6 +90,48 @@ impl Point {
     /// Creates a point from its two coordinates.
     pub const fn new(x: f64, y: f64) -> Self {
         Self { x, y }
+    }
+
+    /// The point at `x`, `y` in the picture of the display with this number, counted from 1.
+    pub fn on_display(number: u32, x: f64, y: f64) -> Self {
+        Self::new(x + f64::from(number.saturating_sub(MAIN_DISPLAY)) * DISPLAY_STRIDE, y)
+    }
+
+    /// The number of the display the point is on.
+    pub fn display(self) -> u32 {
+        // A little to the left of the main picture is still on its display.
+        (self.x / DISPLAY_STRIDE).floor().clamp(0.0, f64::from(MAX_DISPLAYS - MAIN_DISPLAY)) as u32
+            + MAIN_DISPLAY
+    }
+
+    /// Where the point is in the picture of its display.
+    pub fn in_picture(self) -> Self {
+        Self::new(self.x - f64::from(self.display() - MAIN_DISPLAY) * DISPLAY_STRIDE, self.y)
+    }
+
+    /// The position as a line writes it whose other positions are on `display`: `640,360`, or
+    /// `2:640,360` when it is on another one. Up to two decimals.
+    fn written_on(self, display: u32) -> String {
+        let Self { x, y } = self.in_picture();
+        let rounded = |value: f64| (value * 100.0).round() / 100.0;
+        let number = if self.display() == display { String::new() } else { format!("{}:", self.display()) };
+        format!("{number}{},{}", rounded(x), rounded(y))
+    }
+}
+
+/// The way positions are told: `640,360`, and `640,360 on display 2` away from the main one.
+impl fmt::Display for Point {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { x, y } = self.in_picture();
+        match formatter.precision() {
+            Some(precision) => write!(formatter, "{x:.precision$},{y:.precision$}")?,
+            None => write!(formatter, "{x},{y}")?,
+        }
+        if self.display() == MAIN_DISPLAY {
+            Ok(())
+        } else {
+            write!(formatter, " on display {}", self.display())
+        }
     }
 }
 
@@ -176,6 +237,8 @@ pub enum Command {
         dy: i32,
         /// Horizontal amount in pixels.
         dx: i32,
+        /// Optional position to scroll at; `None` scrolls where the pointer is.
+        at: Option<Point>,
     },
     /// Press and release a key chord.
     Press(KeyChord),
@@ -211,8 +274,12 @@ pub enum Command {
     Open(String),
     /// Open a web page (http or https only) in the default browser.
     OpenAddress(String),
+    /// Open a document or a folder in its usual app: a path from `/` or `~/` on.
+    OpenPath(String),
     /// Arrange the frontmost window.
     Window(WindowAction),
+    /// The positions in the lines after this one are on the display with this number.
+    OnDisplay(u32),
     /// Ask where things are in the picture: descriptions separated by `;`.
     Find(String),
     /// A pointer command aimed at things described in words instead of at coordinates. The

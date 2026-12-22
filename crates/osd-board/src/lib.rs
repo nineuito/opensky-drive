@@ -169,6 +169,12 @@ mod handle {
             Self::on_main(BoardWindow::hide);
         }
 
+        /// Lets screen recordings see the board. The caller must then keep this app's windows out
+        /// of the pictures it takes for the model.
+        pub fn set_visible_in_recordings(&self, is_visible: bool) {
+            Self::on_main(move |board| board.set_visible_in_recordings(is_visible));
+        }
+
         /// Says what on the board is under the person's mouse pointer and circles it, unless a
         /// stop came after `since` was read. Waits up to `timeout` for the page.
         pub fn point(&self, since: Generation, timeout: Duration) -> Outcome {

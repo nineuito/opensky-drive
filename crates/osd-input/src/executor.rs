@@ -2,7 +2,7 @@
 
 use crate::keymap::{self, KeyStroke};
 use crate::motion::{self, CursorSpeed};
-use crate::{EventSink, InputError, MouseAction, PictureGeometry, ScreenPoint};
+use crate::{DesktopGeometry, EventSink, InputError, MouseAction, ScreenPoint};
 use osd_command::{Command, HoldTarget, Key, KeyChord, Modifiers, MouseButton, MoveTarget, Point};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,7 +41,7 @@ impl Default for ExecutorConfig {
 pub struct Executor<S: EventSink> {
     sink: S,
     config: ExecutorConfig,
-    geometry: PictureGeometry,
+    geometry: DesktopGeometry,
     held_button: Option<MouseButton>,
     held_modifiers: Modifiers,
     held_keys: Vec<u16>,
@@ -50,11 +50,11 @@ pub struct Executor<S: EventSink> {
 
 impl<S: EventSink> Executor<S> {
     /// Creates an executor that posts to `sink` and maps coordinates with `geometry`.
-    pub fn new(sink: S, geometry: PictureGeometry, config: ExecutorConfig) -> Self {
+    pub fn new(sink: S, geometry: impl Into<DesktopGeometry>, config: ExecutorConfig) -> Self {
         Self {
             sink,
             config,
-            geometry,
+            geometry: geometry.into(),
             held_button: None,
             held_modifiers: Modifiers::default(),
             held_keys: Vec::new(),
@@ -62,14 +62,14 @@ impl<S: EventSink> Executor<S> {
         }
     }
 
-    /// Replaces the picture geometry, for example after the capture size changes.
-    pub fn set_geometry(&mut self, geometry: PictureGeometry) {
-        self.geometry = geometry;
+    /// Replaces the geometry of the pictures, for example after a display was added.
+    pub fn set_geometry(&mut self, geometry: impl Into<DesktopGeometry>) {
+        self.geometry = geometry.into();
     }
 
     /// The geometry currently used to map coordinates.
-    pub fn geometry(&self) -> PictureGeometry {
-        self.geometry
+    pub fn geometry(&self) -> &DesktopGeometry {
+        &self.geometry
     }
 
     /// The sink events are posted to.
@@ -112,7 +112,7 @@ impl<S: EventSink> Executor<S> {
         self.held_button.is_some()
     }
 
-    /// Current pointer position on screen, which may be on another display than the picture.
+    /// Current pointer position on screen.
     ///
     /// # Errors
     /// Returns [`InputError::PointerUnavailable`] if the position cannot be read.
@@ -120,7 +120,7 @@ impl<S: EventSink> Executor<S> {
         self.sink.pointer_position()
     }
 
-    /// Current pointer position in picture pixels.
+    /// Current pointer position in the picture of the display it is on.
     ///
     /// # Errors
     /// Returns [`InputError::PointerUnavailable`] if the position cannot be read.
@@ -141,7 +141,12 @@ impl<S: EventSink> Executor<S> {
             Command::Move { target, speed } => self.move_pointer(*target, *speed),
             Command::Click { button, count, at } => self.click(*button, *count, *at),
             Command::Drag { button, path } => self.drag(*button, path),
-            Command::Scroll { dy, dx } => self.sink.scroll(*dy, *dx, self.held_modifiers),
+            Command::Scroll { dy, dx, at } => {
+                if let Some(point) = at {
+                    self.glide_to(*point)?;
+                }
+                self.sink.scroll(*dy, *dx, self.held_modifiers)
+            }
             Command::Press(chord) => self.press(*chord),
             Command::Keys { chords, times } => self.press_row(chords, *times),
             Command::Hold(target) => self.hold(target),
@@ -154,9 +159,11 @@ impl<S: EventSink> Executor<S> {
             }
             Command::Open(_)
             | Command::OpenAddress(_)
+            | Command::OpenPath(_)
             | Command::Element { .. }
             | Command::Wait { .. }
             | Command::Window(_)
+            | Command::OnDisplay(_)
             | Command::Find(_)
             | Command::Aimed { .. }
             | Command::Zoom(_)
@@ -220,6 +227,18 @@ impl<S: EventSink> Executor<S> {
             None => motion::preset_duration(distance, self.config.cursor_speed),
         };
         self.glide(from, to, duration)
+    }
+
+    /// Executes one input command as a finger on a screen does it: the pointer is where the
+    /// command starts at once instead of going there.
+    ///
+    /// # Errors
+    /// As [`Executor::execute`].
+    pub fn execute_by_touch(&mut self, command: &Command) -> Result<(), InputError> {
+        let speed = std::mem::replace(&mut self.config.cursor_speed, CursorSpeed::Fast);
+        let done = self.execute(command);
+        self.config.cursor_speed = speed;
+        done
     }
 
     /// Moves the pointer from `from` to `to` over `duration`, dragging if a button is held.
@@ -447,7 +466,7 @@ fn stroke_or_error(key: Key) -> Result<KeyStroke, InputError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RecordedEvent, RecordingSink};
+    use crate::{DisplayGeometry, PictureGeometry, RecordedEvent, RecordingSink};
     use osd_command::parse_line;
 
     fn executor() -> Executor<RecordingSink> {
@@ -463,6 +482,28 @@ mod tests {
 
     fn run(executor: &mut Executor<RecordingSink>, line: &str) -> Result<(), InputError> {
         executor.execute(&parse_line(line).expect("valid command"))
+    }
+
+    #[test]
+    fn the_pointer_goes_to_the_display_a_position_names_and_moves_on_there() {
+        let mut executor = executor();
+        let main = *executor.geometry().main();
+        let picture = PictureGeometry {
+            display_origin: ScreenPoint { x: 1000.0, y: -200.0 },
+            points_per_pixel: 1.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let second = DisplayGeometry { number: 2, width: 800.0, height: 600.0, picture };
+        executor.set_geometry(DesktopGeometry::new(main, vec![second]));
+        run(&mut executor, "click 2:100,50").expect("clicks");
+        assert_eq!(executor.pointer_on_screen(), Ok(ScreenPoint { x: 1100.0, y: -150.0 }));
+        assert_eq!(executor.pointer_in_picture(), Ok(Point::on_display(2, 100.0, 50.0)));
+        run(&mut executor, "move +50,-10").expect("moves");
+        assert_eq!(executor.pointer_in_picture(), Ok(Point::on_display(2, 150.0, 40.0)));
+        run(&mut executor, "drag 2:150,40 400,300").expect("drags to the main display");
+        assert_eq!(executor.pointer_on_screen(), Ok(ScreenPoint { x: 200.0, y: 150.0 }));
+        assert_eq!(run(&mut executor, "click 3:1,1"), Err(InputError::NoDisplay(3)));
     }
 
     fn mouse_events(executor: &Executor<RecordingSink>) -> Vec<(MouseAction, ScreenPoint, u8)> {
@@ -550,6 +591,22 @@ mod tests {
         assert!(events[down + 1..up].iter().all(|event| event.0 == MouseAction::Drag));
         assert_eq!(events[up].1, ScreenPoint { x: 200.0, y: 50.0 });
         assert!(!executor.is_holding());
+    }
+
+    #[test]
+    fn by_touch_the_pointer_does_not_travel_to_where_a_command_starts() {
+        let mut executor = executor();
+        for text in ["click 1000,600", "drag 100,100 400,100"] {
+            let command = parse_line(text).expect("valid command");
+            let before = mouse_events(&executor).len();
+            executor.execute_by_touch(&command).expect("done");
+            let events = &mouse_events(&executor)[before..];
+            assert_eq!(events[0].0, MouseAction::Move, "{text}");
+            assert_eq!((events[1].0, events[1].1), (MouseAction::Down, events[0].1), "{text}");
+        }
+        let before = mouse_events(&executor).len();
+        run(&mut executor, "move 1000,600").expect("move");
+        assert!(mouse_events(&executor).len() > before + 1, "the assistant's still travels");
     }
 
     #[test]
@@ -692,6 +749,14 @@ mod tests {
             run(&mut executor, "hotkey teleport"),
             Err(InputError::UnknownHotkey("teleport".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_scroll_with_a_position_goes_there_first() {
+        let mut executor = executor();
+        run(&mut executor, "scroll 120 at 100,50").expect("scroll");
+        assert_eq!(executor.pointer_in_picture().expect("a pointer"), Point::new(100.0, 50.0));
+        assert_eq!(executor.sink().events.last(), Some(&RecordedEvent::Scroll { dy: 120, dx: 0 }));
     }
 
     #[test]

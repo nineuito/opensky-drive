@@ -10,12 +10,15 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+osd-command = { path = "../osd-command" }
 thiserror = "2.0.21"
 
 
 [target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3.1"
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 objc2-application-services = "0.3.2"
 objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
 objc2-foundation = "0.3.2"

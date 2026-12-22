@@ -1,4 +1,4 @@
-//! The `start` subcommand: a live session with the realtime model.
+//! The `start` subcommand: a live session with a model.
 //!
 //! Threads: the main thread runs AppKit for the overlay and owns the audio streams; a network
 //! thread runs the connection; a conductor thread reacts to the model's events; a worker thread
@@ -8,42 +8,62 @@
 //! goes up. Each batch of commands belongs to the turn in which it began, and work from an
 //! earlier turn is never executed.
 
+mod adviser;
+mod brain;
+mod memory;
+mod phone;
 #[cfg(test)]
 mod scenario;
+mod sight;
 mod tutor;
 mod wake_listener;
 
 use crate::StartOptions;
+use crate::accounts::Accounts;
 use crate::batch::{self, CallLog};
+use crate::brains::Kind;
+use crate::calculator;
+use crate::displays::Displays;
 use crate::doctor::{MicrophoneAccess, microphone_access};
 use crate::gate;
+use crate::memory_dialog;
+use crate::phone_dialog;
 use crate::reply_setting;
 use crate::runner::{self, IS_SHUTTING_DOWN, SharedExecutor, lock};
+use crate::session_lock;
 use crate::session_log;
+use crate::switches::{self, Switch};
 use crate::task_words;
 use crate::tutor_setting;
 use crate::waiting;
+use adviser::Adviser;
 use anyhow::Context;
-use core_graphics::display::CGDisplay;
+use brain::{Brain, BrainConfig, Brains, Slot};
+use memory::{Keeper, Memory};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-use osd_capture::macos::ScreenCapturer;
-use osd_capture::{ChangeDetector, Frame, SettleRule, Settler};
-use osd_command::{AimedAction, Command, MoveTarget, Point, parse_line};
+use osd_capture::{Frame, SettleRule, Settler};
+use osd_command::{AimedAction, Command, MoveTarget, Point, parse_line, parse_line_on};
+use osd_engine::local::Failure;
 use osd_engine::locate::LocateClient;
 use osd_engine::protocol::SessionSettings;
+use osd_engine::provider::Provider;
 use osd_engine::realtime::{ApiKey, RealtimeConfig, SessionEnd};
 use osd_engine::reply_mode::{self, ReplyMode, SharedReplyMode};
 use osd_engine::task_desk::{Nudge, TaskDesk};
 use osd_engine::tutor_mode::{self, SharedTutorMode, TutorMode};
-use osd_engine::{EngineEvent, EngineInput, SAMPLE_RATE, instructions};
-use osd_input::macos::{CgSink, main_display_geometry, monitor_keys};
-use osd_input::{Executor, ExecutorConfig, PersonKey, PictureGeometry};
+use osd_engine::{EngineError, EngineEvent, EngineInput, Preparation, SAMPLE_RATE, instructions};
+use osd_input::macos::{CgSink, monitor_keys};
+use osd_input::{Executor, ExecutorConfig, PersonKey};
+use osd_memory::Event;
 use osd_overlay::cursor::Signals as MoodSignals;
 use osd_overlay::{Mood, OverlayHandle};
+use osd_remote::{Hub, Speaker, State};
+use phone::{Phone, PhoneDesk};
+use sight::{Look, NewPictures, Sight};
 use std::collections::HashMap;
 use std::io::Write;
-use std::process::Command as Process;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -52,7 +72,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 /// How long a `board` call waits for the page to draw and answer.
 const BOARD_WAIT: Duration = Duration::from_secs(3);
 
-/// Time for the screen to settle after earlier lines of a call, before a lookup.
+/// Time for the screen to settle after earlier lines of a call when it cannot be looked at.
 const SETTLE: Duration = Duration::from_millis(350);
 /// How long the confirm chip waits for the person before no answer counts as no.
 const CONFIRM_WAIT: Duration = Duration::from_secs(15);
@@ -85,7 +105,9 @@ const CHESS_GAME_AWAKE: Duration = Duration::from_secs(180);
 /// `last_chess_call` before any chess move.
 const NO_CHESS_CALL: u64 = u64::MAX;
 /// Time between two looks at the screen while waiting for it to stop changing.
-const SETTLE_POLL: Duration = Duration::from_millis(60);
+const SETTLE_POLL: Duration = Duration::from_millis(20);
+/// Time between two looks at a control that was just clicked: at its list, or its focus.
+const CONTROL_POLL: Duration = Duration::from_millis(60);
 /// A connection that lasted at least this long counts as having worked; one that ended
 /// sooner counts as a failed attempt.
 const HEALTHY_CONNECTION: Duration = Duration::from_secs(30);
@@ -109,6 +131,11 @@ const TAKEN_OVER: &str = "The person took over the keyboard or mouse, so the tas
 /// What the model is told when the person paused the task.
 const PAUSED: &str =
     "The person paused the task. Say \"Paused\" and nothing more, and do nothing until they say to continue.";
+
+/// What the model is told when the person goes on from their phone.
+const ON_PHONE: &str = "The person is away from the Mac now and uses it from their phone: they see its screen there, write to you and read your replies in a chat. Replies are written, not spoken: use a few words.";
+/// What the model is told when they are back.
+const BACK_AT_MAC: &str = "The person is back at the Mac.";
 
 /// How many characters at the end of a reply are looked at for a question.
 const QUESTION_TAIL: usize = 120;
@@ -166,6 +193,8 @@ enum Signal {
     StopKey,
     /// The connection ended and a new session is being started.
     Reconnecting,
+    /// The menu's "Forget Everything".
+    Forget,
     /// The person typed or clicked while a task ran, at this session time: they took over,
     /// unless the click was on the app's own menu.
     TakenOver { at: Duration },
@@ -176,6 +205,13 @@ enum Signal {
     /// Time to look at the running task again: its next round may be due, or a reminder
     /// was put off while the person spoke or the model was busy.
     TaskCheck,
+    /// The person wrote this on their phone.
+    Asked(String),
+    /// The person is about to use the mouse or keyboard from their phone, which waits until
+    /// this is answered: the assistant has let go of them then.
+    PhoneActs(mpsc::Sender<()>),
+    /// The person pressed a key or clicked at the Mac after using it from their phone.
+    BackAtMac,
     /// The words of a piece of speech heard during a pause did not arrive in time.
     WordsOverdue(String),
     /// The assistant went to sleep (`--wake-word`): stop talking and acting.
@@ -231,14 +267,59 @@ struct Shared {
     /// When the menu last opened or closed, in milliseconds of session time plus one; zero
     /// when it never has.
     menu_seen: AtomicU64,
-    /// Whether replies are spoken or written, as the menu or the model last set it. Each
-    /// reply request reads it.
+    /// Whether replies are spoken or written. Each reply request reads it.
     reply_mode: SharedReplyMode,
+    /// The same, as the menu or the model last set it. Read on the phone, replies are written
+    /// whatever it says.
+    chosen_reply_mode: SharedReplyMode,
     /// How readily the model teaches on the board, as the menu or the model last set it.
     tutor_mode: SharedTutorMode,
+    /// Whether a click that pays, buys, sends or deletes waits for the person to allow it, as
+    /// they last chose in the menu.
+    asks_first: AtomicBool,
+    /// The displays as the model's pictures show them.
+    displays: Mutex<Displays>,
+    /// True while the assistant waits for the person to allow a step.
+    is_asking: AtomicBool,
+    /// True from the moment the person uses the Mac from their phone until they are back at it:
+    /// the microphone is off, and replies are written.
+    is_on_phone: AtomicBool,
+    /// What the phone is told.
+    hub: Arc<Hub>,
+    /// How far this Mac is from hearing the person, and the session time since when.
+    preparation: Mutex<(Preparation, Duration)>,
 }
 
 impl Shared {
+    fn preparation(&self) -> (Preparation, Duration) {
+        *self.preparation.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_preparation(&self, stage: Preparation) {
+        let since = self.now();
+        *self.preparation.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (stage, since);
+    }
+
+    /// What the pill on the screen and the menu show: the open task, or else what the session
+    /// still waits for.
+    fn hud(&self) -> Option<osd_engine::task_hud::Hud> {
+        let now = self.now();
+        let task = osd_engine::task_hud::hud(&self.task(), now);
+        task.or_else(|| {
+            let (stage, since) = self.preparation();
+            osd_engine::task_hud::preparing(stage, now.saturating_sub(since))
+        })
+    }
+
+    /// Lets the person have the keyboard and mouse: what is being done ends, and with it the
+    /// rest of its batch.
+    fn give_way(&self) {
+        self.has_person_typed.store(true, Ordering::SeqCst);
+        if self.is_executing.load(Ordering::SeqCst) {
+            self.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Records that the menu-bar menu opened or closed.
     fn on_menu_shown(&self, is_open: bool) {
         self.is_menu_open.store(is_open, Ordering::SeqCst);
@@ -260,6 +341,15 @@ impl Shared {
 
     fn turn(&self) -> u64 {
         self.turn.load(Ordering::SeqCst)
+    }
+
+    fn displays(&self) -> Displays {
+        self.displays.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    fn set_displays(&self, displays: Displays) {
+        self.hub.set_displays(displays.for_phone());
+        *self.displays.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = displays;
     }
 
     fn send(&self, input: EngineInput) {
@@ -317,47 +407,64 @@ impl Shared {
     }
 }
 
-/// Runs a live session until the connection ends or the process is interrupted.
-///
-/// # Errors
-/// Returns an error when a permission, the API key, the screen or an audio device is missing.
-pub fn run(options: StartOptions) -> anyhow::Result<()> {
-    let api_key = load_api_key(&options.keychain_service, &options.keychain_account)?;
-    run_with_key(options, api_key)
+/// Why a session ended that could not go on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failed {
+    /// What the person is told, without anything that looks like a key.
+    pub reason: String,
+    /// Their ChatGPT plan is used up for now.
+    pub is_plan_used_up: bool,
 }
 
-/// Runs a live session with a key that is already loaded.
-///
-/// # Errors
-/// As [`run`].
+impl From<String> for Failed {
+    fn from(reason: String) -> Self {
+        // A service message can quote part of a refused key.
+        Self { reason: batch::without_key(&reason), is_plan_used_up: false }
+    }
+}
+
+impl From<EngineError> for Failed {
+    fn from(error: EngineError) -> Self {
+        let is_plan_used_up = matches!(error, EngineError::Plan(Failure::PlanUsedUp));
+        Self { is_plan_used_up, ..Self::from(error.to_string()) }
+    }
+}
+
 /// How a session started from Finder shows why it ended: it has no terminal for its log.
-static FAILURE_DIALOG: std::sync::OnceLock<fn(String)> = std::sync::OnceLock::new();
+static FAILURE_DIALOG: std::sync::OnceLock<fn(&Failed)> = std::sync::OnceLock::new();
 
 /// Has a failure that ends the session also be shown with `show`, which must return quickly.
 /// Without it, a failure is only logged.
-pub fn show_failures_with(show: fn(String)) {
+pub fn show_failures_with(show: fn(&Failed)) {
     let _ = FAILURE_DIALOG.set(show);
 }
 
 /// Ends the process at once after a failure that ends the session. Opened from Finder, the
 /// reason is also shown, so the app does not just vanish.
-fn exit_on_failure(reason: &str) -> ! {
+fn exit_on_failure(failed: &Failed) -> ! {
     if let Some(show) = FAILURE_DIALOG.get() {
-        show(batch::without_key(reason));
+        show(failed);
     }
     exit_process(1)
 }
 
-/// Ends the app, and with it the added MCP servers: they run in their own process groups,
-/// so they would otherwise live on.
+/// Ends the app, and with it what would otherwise live on: the added MCP servers, which run in
+/// their own process groups, and the way in from the phone.
 fn exit_process(status: i32) -> ! {
     osd_mcp::kill_all();
+    osd_remote::close_tunnels();
     std::process::exit(status)
 }
 
-pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()> {
+/// Runs a live session until the connection ends or the process is interrupted.
+///
+/// # Errors
+/// Returns an error when a permission, what the model needs, the screen or an audio device is
+/// missing.
+pub fn run(options: StartOptions, accounts: Arc<Accounts>) -> anyhow::Result<()> {
     let mtm = MainThreadMarker::new().context("the session must be started on the main thread")?;
-    runner::remember_usable_area(mtm);
+    let source = Source::new(&options, accounts)?;
+    let _lock = session_lock::take()?;
     if !osd_capture::macos::has_capture_permission() {
         anyhow::bail!("Screen Recording permission is missing; run `openskydrive doctor --request`");
     }
@@ -386,37 +493,41 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         None
     };
 
-    let bounds = CGDisplay::main().bounds();
-    let (width, height) =
-        osd_capture::picture_size(bounds.size.width, bounds.size.height, options.picture_width);
+    let displays = Displays::now(picture_size(options.picture_width), &osd_inspect::macos::screens(mtm))
+        .context("there is no display to look at")?;
+    let (width, height) = displays.main().picture_size();
     if !options.no_log {
         match session_log::start() {
             Ok(path) => tracing::info!(path = %path.display(), "session log"),
             Err(error) => tracing::warn!(%error, "no session log will be written"),
         }
     }
+    session_log::record("displays", &displays.summary());
     session_log::record(
         "start",
         &format!(
             "version {} model {} voice {} picture {width}x{height} audio {} wake word {}",
             env!("CARGO_PKG_VERSION"),
-            options.model,
-            options.voice,
+            options.model(),
+            options.voice(),
             if options.no_audio { "off" } else { "on" },
             if wake_phrase.is_some() { "on" } else { "off" }
         ),
     );
-    let geometry = main_display_geometry(f64::from(width), f64::from(height));
+    if let Source::Brains(brains) = &source {
+        brains.refresh_plan();
+    }
     let sink = CgSink::new().context("cannot post input; run `openskydrive doctor --request`")?;
-    let executor = Executor::new(sink, geometry, ExecutorConfig::default());
+    let executor = Executor::new(sink, displays.geometry(), ExecutorConfig::default());
     let cancel = executor.cancel_flag();
     let executor: SharedExecutor = Arc::new(Mutex::new(executor));
     runner::release_input_on_interrupt(Some(Arc::clone(&executor)))?;
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let overlay = osd_overlay::install(mtm, geometry.points_per_pixel)
+    let overlay = osd_overlay::install(mtm, displays.geometry().main().picture.points_per_pixel)
         .context("there is no screen to draw the overlay on")?;
+    overlay.set_displays(displays.areas());
     if options.record {
         // Safe for the model's pictures: the capturer leaves this app's windows out.
         overlay.set_visible_in_recordings(true);
@@ -434,6 +545,10 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     }
 
     let (inputs, engine_inputs) = unbounded_channel();
+    let hub = Arc::new(Hub::default());
+    hub.set_displays(displays.for_phone());
+    // Without sound every reply is written, whatever was chosen before.
+    let reply_mode = if options.no_audio { ReplyMode::Text } else { reply_setting::load() };
     let shared = Arc::new(Shared {
         has_person_typed: AtomicBool::new(false),
         is_executing: AtomicBool::new(false),
@@ -456,13 +571,22 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         started: Instant::now(),
         is_menu_open: AtomicBool::new(false),
         menu_seen: AtomicU64::new(0),
-        // Without sound every reply is written, whatever was chosen before.
-        reply_mode: SharedReplyMode::new(if options.no_audio {
-            ReplyMode::Text
-        } else {
-            reply_setting::load()
-        }),
+        reply_mode: SharedReplyMode::new(reply_mode),
+        chosen_reply_mode: SharedReplyMode::new(reply_mode),
         tutor_mode: SharedTutorMode::new(tutor_setting::load()),
+        asks_first: AtomicBool::new(switches::ASK_FIRST.load()),
+        displays: Mutex::new(displays),
+        is_asking: AtomicBool::new(false),
+        is_on_phone: AtomicBool::new(false),
+        hub,
+        preparation: Mutex::new((
+            // Without a realtime model it is models on this Mac that hear and speak.
+            match source {
+                Source::Brains(_) if !options.no_audio => Preparation::Loading,
+                _ => Preparation::Done,
+            },
+            Duration::ZERO,
+        )),
     });
     session_log::record("reply mode", shared.reply_mode.get().word());
     session_log::record("tutor mode", shared.tutor_mode.get().word());
@@ -482,20 +606,28 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         Some(start_audio(&shared, Arc::clone(&is_ready), !options.no_echo_cancellation, microphone_route)?)
     };
     let playback = audio.as_ref().map(osd_audio::AudioIo::playback);
-    spawn_cursor_mood(overlay, Arc::clone(&shared), audio.as_ref().map(osd_audio::AudioIo::playback));
+    spawn_cursor_mood(
+        overlay,
+        Arc::clone(&shared),
+        Arc::clone(&is_ready),
+        audio.as_ref().map(osd_audio::AudioIo::playback),
+    );
     spawn_task_hud(overlay, Arc::clone(&shared));
-    let captions = spawn_reply_captions(overlay, f64::from(width), f64::from(height));
+    let captions = spawn_reply_captions(overlay, Arc::clone(&shared));
 
     // The cost of the API use since the app started, shown in the menu.
     let meter = Arc::new(osd_engine::cost::Meter::default());
-    let locator = (!options.locator_model.trim().is_empty()).then(|| Locator {
-        api_key: api_key.clone(),
-        model: options.locator_model.trim().to_owned(),
-        meter: Arc::clone(&meter),
-        client: LocateClient::new(),
-        is_broken: AtomicBool::new(false),
-        refusals: AtomicU32::new(0),
-    });
+    let locator = match &source {
+        Source::Realtime(api_key) if !options.locator_model().is_empty() => Some(Locator {
+            api_key: api_key.clone(),
+            model: options.locator_model().to_owned(),
+            meter: Arc::clone(&meter),
+            client: LocateClient::new(),
+            is_broken: AtomicBool::new(false),
+            refusals: AtomicU32::new(0),
+        }),
+        _ => None,
+    };
     // Started before the session, which offers their tools from its first message.
     let (toolbox, mut tools) = match options.mcp_config.as_deref() {
         Some(path) => {
@@ -509,7 +641,12 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         }
         None => (None, Vec::new()),
     };
-    let mut model_instructions = instructions::build(width, height, locator.is_some());
+    let mut model_instructions = match source {
+        Source::Brains(_) => {
+            osd_engine::local::instructions::build(width as u32, height as u32, options.voice())
+        }
+        Source::Realtime(_) => instructions::build(width as u32, height as u32, locator.is_some()),
+    };
     if !tools.is_empty() {
         model_instructions.push_str(crate::toolbox::INSTRUCTIONS_NOTE);
     }
@@ -531,16 +668,36 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         model_instructions.push_str(&osd_chess::instructions_note(opponents));
         std::cell::RefCell::new(osd_chess::ChessTool::with_stockfish())
     });
-    // After the added tools' note: this is the app's own tool.
+    let memory = if options.no_memory {
+        None
+    } else {
+        let keeper = match &source {
+            Source::Brains(brains) => Some(Keeper { asides: brains.memory(), meter: Arc::clone(&meter) }),
+            // With a realtime model there is only the journal.
+            Source::Realtime(_) => None,
+        };
+        start_memory(keeper, &shared)
+    };
+    if memory.is_some() {
+        tools.extend(memory::tools());
+        model_instructions.push_str(osd_memory::INSTRUCTIONS_NOTE);
+    }
+    // After the added tools' note: these are the app's own tools.
+    tools.push(calculator::tool_spec());
     tools.push(reply_mode::tool_spec());
     // Lessons need the board to show them and a planner to write them.
-    let planner = (board.is_some() && !options.lesson_model.trim().is_empty()).then(|| tutor::Planner {
-        api_key: api_key.clone(),
-        model: options.lesson_model.trim().to_owned(),
-        effort: Some(options.lesson_effort.clone()).filter(|effort| effort != "default"),
-        meter: Arc::clone(&meter),
-        client: LocateClient::new(),
-    });
+    let planner = match options.lesson_model() {
+        model if board.is_some() && !model.is_empty() => {
+            let adviser = match &source {
+                Source::Brains(brains) => brains.lessons(),
+                Source::Realtime(api_key) => {
+                    Slot::new(Adviser::with_key(api_key.clone(), model, options.lesson_effort()))
+                }
+            };
+            Some(tutor::Planner { adviser, meter: Arc::clone(&meter) })
+        }
+        _ => None,
+    };
     if board.is_some() {
         let (description, parameters) = osd_board::spec(planner.is_some());
         tools.push(osd_engine::protocol::ToolSpec {
@@ -565,20 +722,28 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     // The mode the instructions were written for; a renewed session reuses them, so a later
     // change is told to it as a note.
     let instructed_tutor_mode = planner.is_some().then(|| shared.tutor_mode.get());
-    let config = RealtimeConfig {
-        api_key,
-        model: options.model.clone(),
-        settings: SessionSettings {
-            instructions: model_instructions,
-            voice: options.voice.clone(),
-            tools,
-            is_text_only: false,
+    let settings = SessionSettings {
+        instructions: model_instructions,
+        voice: options.voice().to_owned(),
+        tools,
+        is_text_only: false,
+    };
+    let brain = match &source {
+        Source::Brains(brains) => BrainConfig::Local {
+            chosen: brains.chosen(),
+            settings,
+            models: (!options.no_audio).then(speech_models_folder).transpose()?,
         },
-        max_session: (options.session_minutes > 0.0)
-            .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0))),
+        Source::Realtime(api_key) => BrainConfig::Realtime(RealtimeConfig {
+            api_key: api_key.clone(),
+            model: options.model().to_owned(),
+            settings,
+            max_session: (options.session_minutes > 0.0)
+                .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0))),
+        }),
     };
     spawn_network(
-        config,
+        brain,
         shared.reply_mode.clone(),
         engine_inputs,
         // A scripted run has nobody to ask again, so it ends with an error instead.
@@ -590,11 +755,12 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
 
     let (work, work_queue) = mpsc::channel();
     let worker = Worker {
-        geometry,
         executor: Arc::clone(&executor),
         overlay,
         shared: Arc::clone(&shared),
         picture_width: options.picture_width,
+        instructed_size: (width, height),
+        told_size: std::cell::Cell::new((width, height)),
         refs: std::cell::RefCell::default(),
         are_refs_pending: std::cell::Cell::new(false),
         readings_taken: std::cell::Cell::new(0),
@@ -613,9 +779,17 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         closer_looks: std::cell::RefCell::default(),
         last_k_press: std::cell::Cell::new(None),
         is_pressing_own_k: std::cell::Cell::new(false),
+        memory: memory.clone(),
     };
     if worker.planner.is_some() {
-        tutor::warm_up_text_reader();
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            // The speech models first: the person waits for those.
+            while shared.preparation().0 != Preparation::Done {
+                std::thread::sleep(HUD_INTERVAL);
+            }
+            tutor::warm_up_text_reader();
+        });
     }
     std::thread::spawn(move || worker.run(work_queue));
     if let Some(phrase) = wake_phrase {
@@ -634,6 +808,23 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         let _ = listener_slot.set(listener);
     }
     spawn_screen_watch(options.watch_seconds, Arc::clone(&shared), Arc::clone(&is_ready), work.clone());
+    let phone = Rc::new(Phone::new(PhoneDesk {
+        shared: Arc::clone(&shared),
+        executor: Arc::clone(&executor),
+        overlay,
+        board,
+        picture_width: options.picture_width,
+        is_recorded: options.record,
+        signals: signals.clone(),
+        listener: listener_slot,
+        mirrors: Mutex::default(),
+    }));
+    if switches::PHONE_REMOTE.load()
+        && let Err(error) = phone.open()
+    {
+        session_log::record("phone", &format!("not let in: {error}"));
+        tracing::warn!(%error, "the phone cannot be let in");
+    }
     let menu_executor = Arc::clone(&executor);
     let conductor = Conductor {
         shared,
@@ -654,13 +845,20 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         meter: Arc::clone(&meter),
         board,
         instructed_tutor_mode,
+        memory,
+        brains: source.brains(),
+        unasked: Vec::new(),
+        last_words: String::new(),
+        undone: None,
+        show_phone_use: crate::status_item::show_phone_use,
     };
     let is_cursor_shown = !conductor.options.no_cursor;
-    let should_check_for_update = !conductor.options.no_update_check;
+    let should_check_for_update = conductor.options.update_check;
     let menu_cancel = Arc::clone(&conductor.shared.cancel);
     let menu_shared = Arc::clone(&conductor.shared);
     let can_speak = !conductor.options.no_audio;
     let can_tutor = conductor.instructed_tutor_mode.is_some();
+    let menu_memory = conductor.memory.clone();
     std::thread::spawn(move || conductor.run(signal_queue).end_process());
 
     let newer_version = Arc::new(std::sync::OnceLock::new());
@@ -710,16 +908,21 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                 }
             }),
             can_tutor,
+            asks_first: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move || shared.asks_first.load(Ordering::SeqCst)
+            }),
+            on_asks_first: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move |is_on| switch_asking_first(&shared, is_on)
+            }),
+            brains: source.brains().map(|brains| brain_actions(mtm, brains)),
+            memory: menu_memory.map(|memory| memory_actions(mtm, memory, signals.clone())),
+            phone: phone_actions(mtm, &phone),
             on_stop: Box::new({
                 let signals = signals.clone();
                 let shared = Arc::clone(&menu_shared);
-                move || {
-                    // As the stop key does: a chess game ends and is forgotten.
-                    shared.end_chess_game();
-                    shared.is_chess_stopped.store(true, Ordering::SeqCst);
-                    // The conductor only stops when the process exits.
-                    let _ = signals.send(Signal::StopKey);
-                }
+                move || stop_by_hand(&shared, &signals)
             }),
             on_task_toggle: Box::new({
                 let signals = signals.clone();
@@ -730,7 +933,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             task_shown_at_open: std::cell::Cell::new(crate::status_item::TaskShown::None),
             task_line: Box::new({
                 let shared = Arc::clone(&menu_shared);
-                move || osd_engine::task_hud::hud(&shared.task(), shared.now()).map(|hud| hud.line)
+                move || shared.hud().map(|hud| hud.line)
             }),
             on_menu_shown: Box::new({
                 let shared = Arc::clone(&menu_shared);
@@ -771,35 +974,170 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     Ok(())
 }
 
-/// Reads the API key. The environment comes first. With the default item names, the key
-/// pasted into the app comes next, so that a key entered in setup is the one used. Last is
-/// the keychain item named by `service` and `account`, read through the system's own
-/// `security` tool, which the keychain already trusts to read an item made on the command
-/// line. When an item is named, the app's own key is never used in its place: a mistyped name
-/// must not start a session on another key.
-pub(crate) fn load_api_key(service: &str, account: &str) -> anyhow::Result<ApiKey> {
-    if let Ok(key) = std::env::var("OPENAI_API_KEY") {
-        let key = ApiKey::new(&key);
-        if !key.is_empty() {
-            return Ok(key);
+/// What the menu's "Brain" does.
+fn brain_actions(mtm: MainThreadMarker, brains: Arc<Brains>) -> crate::status_item::BrainActions {
+    crate::status_item::BrainActions {
+        shown: Box::new({
+            let brains = Arc::clone(&brains);
+            move || brains.shown()
+        }),
+        on_choose: Box::new({
+            let brains = Arc::clone(&brains);
+            move |model| brains.choose_with_key(mtm, model)
+        }),
+        on_sign_in: Box::new({
+            let brains = Arc::clone(&brains);
+            move || brains.sign_in()
+        }),
+        on_cancel_sign_in: Box::new({
+            let brains = Arc::clone(&brains);
+            move || brains.cancel_sign_in()
+        }),
+        on_sign_out: Box::new(move || brains.sign_out()),
+    }
+}
+
+/// What the menu's "Memory" does.
+fn memory_actions(
+    mtm: MainThreadMarker,
+    memory: Memory,
+    signals: mpsc::Sender<Signal>,
+) -> crate::status_item::MemoryActions {
+    crate::status_item::MemoryActions {
+        is_on: Box::new({
+            let memory = memory.clone();
+            move || memory.is_on()
+        }),
+        on_switch: Box::new({
+            let memory = memory.clone();
+            move |is_on| switch_memory(&memory, is_on)
+        }),
+        on_show: Box::new(move || memory_dialog::show(mtm, &memory.shown())),
+        on_forget: Box::new(move || {
+            if memory_dialog::should_forget(mtm) {
+                // The conductor only stops when the process exits.
+                let _ = signals.send(Signal::Forget);
+            }
+        }),
+    }
+}
+
+/// What the menu's "Phone Remote" does.
+fn phone_actions(mtm: MainThreadMarker, phone: &Rc<Phone>) -> crate::status_item::PhoneActions {
+    let show_link = {
+        let phone = Rc::clone(phone);
+        move || match phone.link() {
+            Ok(link) => phone_dialog::show_link(mtm, &link),
+            Err(reason) => phone_dialog::show_trouble(mtm, &reason),
+        }
+    };
+    // What the person sees once the phone was let in, or could not be.
+    let show_outcome = {
+        let show_link = show_link.clone();
+        move |opened: std::io::Result<()>| match opened {
+            Ok(()) => show_link(),
+            Err(error) => phone_dialog::show_failure(mtm, &error.to_string()),
+        }
+    };
+    crate::status_item::PhoneActions {
+        is_on: Box::new({
+            let phone = Rc::clone(phone);
+            move || phone.is_open()
+        }),
+        on_switch: Box::new({
+            let (phone, show_outcome) = (Rc::clone(phone), show_outcome.clone());
+            move |is_on| {
+                if !is_on {
+                    phone.close();
+                    return save_switch(switches::PHONE_REMOTE, || false);
+                }
+                let opened = phone.open();
+                save_switch(switches::PHONE_REMOTE, || opened.is_ok());
+                show_outcome(opened);
+            }
+        }),
+        on_show_link: Box::new(show_link),
+        on_new_link: Box::new({
+            let phone = Rc::clone(phone);
+            move || {
+                if phone_dialog::should_renew(mtm) {
+                    show_outcome(phone.renew());
+                }
+            }
+        }),
+    }
+}
+
+/// Where a session's answers come from.
+enum Source {
+    /// From models of which one answers, which can be changed while the session goes on.
+    Brains(Arc<Brains>),
+    /// From a realtime model, through this API key.
+    Realtime(ApiKey),
+}
+
+impl Source {
+    /// The one for the model that `options` name.
+    ///
+    /// # Errors
+    /// Returns an error when what the model needs is missing, or when the models that `options`
+    /// name do not go together.
+    fn new(options: &StartOptions, accounts: Arc<Accounts>) -> anyhow::Result<Self> {
+        let (kind, locator, lessons) = (options.kind(), options.locator_model(), options.lesson_model());
+        if kind == Kind::Realtime {
+            for model in [locator, lessons] {
+                if !model.is_empty() && Provider::of(model) != Provider::OpenAi {
+                    anyhow::bail!(
+                        "{model} needs another API key than {}; choose both from OpenAI",
+                        options.model()
+                    );
+                }
+            }
+            return Ok(Self::Realtime(accounts.key(Provider::OpenAi)?));
+        }
+        if !locator.is_empty() {
+            anyhow::bail!(
+                "{} finds things on the screen by itself; leave --locator-model out",
+                options.model()
+            );
+        }
+        if !lessons.is_empty() && Kind::of(lessons) != kind {
+            anyhow::bail!(
+                "lessons can only be planned by a model of the same company as {}",
+                options.model()
+            );
+        }
+        Ok(Self::Brains(Arc::new(Brains::new(accounts, options)?)))
+    }
+
+    /// The models of which one answers.
+    fn brains(&self) -> Option<Arc<Brains>> {
+        match self {
+            Self::Brains(brains) => Some(Arc::clone(brains)),
+            Self::Realtime(_) => None,
         }
     }
-    let is_default_item =
-        service == crate::DEFAULT_KEYCHAIN_SERVICE && account == crate::DEFAULT_KEYCHAIN_ACCOUNT;
-    if is_default_item && let Some(key) = crate::key_store::load() {
-        return Ok(ApiKey::new(&key));
+}
+
+/// Opens the memory. A session without one goes on, and says so in its log.
+fn start_memory(keeper: Option<Keeper>, shared: &Arc<Shared>) -> Option<Memory> {
+    let path = crate::settings::path("memory.sqlite")?;
+    let shared = Arc::clone(shared);
+    // Asleep, the assistant looks at nothing and sends nothing.
+    let is_awake = move || !shared.is_asleep.load(Ordering::SeqCst);
+    match Memory::start(&path, switches::REMEMBER.load(), keeper, is_awake) {
+        Ok(memory) => Some(memory),
+        Err(error) => {
+            tracing::error!(%error, "this session will not be remembered");
+            session_log::record("memory", &format!("off: {error}"));
+            None
+        }
     }
-    let output = Process::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", service, "-a", account, "-w"])
-        .output()
-        .context("could not run /usr/bin/security")?;
-    let key = ApiKey::new(&String::from_utf8_lossy(&output.stdout));
-    if !output.status.success() || key.is_empty() {
-        anyhow::bail!(
-            "no OpenAI API key: open the OpenSkyDrive app to set one up, set OPENAI_API_KEY, or store one in the keychain under service `{service}`, account `{account}`"
-        );
-    }
-    Ok(key)
+}
+
+/// Where the models that hear and speak are kept.
+pub(crate) fn speech_models_folder() -> anyhow::Result<std::path::PathBuf> {
+    crate::settings::path("models").context("the home folder is unknown")
 }
 
 /// Starts the microphone and speaker. With echo cancellation the microphone stays open all
@@ -823,7 +1161,9 @@ fn start_audio(
         let level = osd_audio::loudness_pcm16(&samples);
         levels.microphone_level.store(level.to_bits(), Ordering::Relaxed);
         let is_speaking = slot.lock().ok().and_then(|slot| slot.as_ref().map(osd_audio::Playback::is_active));
-        let samples = if is_speaking == Some(true) { vec![0; samples.len()] } else { samples };
+        // With the person away, what is heard at the Mac is not them.
+        let is_muted = is_speaking == Some(true) || levels.is_on_phone.load(Ordering::SeqCst);
+        let samples = if is_muted { vec![0; samples.len()] } else { samples };
         if let Some(route) = &wake_listener {
             // The listener decides what reaches the model, and checks readiness itself.
             if let Some(listener) = route.get() {
@@ -864,9 +1204,15 @@ fn start_key_monitor(
         if let Some(listener) = wake_listener.get() {
             listener.on_key(key);
         }
+        if shared.is_on_phone.load(Ordering::SeqCst) {
+            // The conductor only stops when the process exits.
+            let _ = signals.send(Signal::BackAtMac);
+        }
         // The person's own key or click while the assistant acts for a task takes the Mac
-        // back from it. Between rounds, or while it waits, the Mac is theirs anyway.
-        let is_persons_input = matches!(key, PersonKey::Pressed | PersonKey::Clicked);
+        // back from it. Between rounds, or while it waits, the Mac is theirs anyway; and a
+        // click while it asks them something is their answer.
+        let is_answer = key == PersonKey::Clicked && shared.is_asking.load(Ordering::SeqCst);
+        let is_persons_input = matches!(key, PersonKey::Pressed | PersonKey::Clicked) && !is_answer;
         let is_acting = [&shared.is_executing, &shared.is_replying, &shared.is_reply_expected]
             .iter()
             .any(|flag| flag.load(Ordering::SeqCst));
@@ -890,17 +1236,9 @@ fn start_key_monitor(
             // Neither the talk key nor a click is typing, so the keyboard is not taken back.
             return;
         }
-        shared.has_person_typed.store(true, Ordering::SeqCst);
-        if shared.is_executing.load(Ordering::SeqCst) {
-            shared.cancel.store(true, Ordering::SeqCst);
-        }
+        shared.give_way();
         if key == PersonKey::Stop {
-            // A stop ends a chess game too: no staying awake for the opponent's reply, and
-            // the game is forgotten.
-            shared.end_chess_game();
-            shared.is_chess_stopped.store(true, Ordering::SeqCst);
-            // The conductor only stops when the process exits.
-            let _ = signals.send(Signal::StopKey);
+            stop_by_hand(&shared, &signals);
         }
     });
     match monitor {
@@ -913,6 +1251,16 @@ fn start_key_monitor(
     }
 }
 
+/// Stops what the assistant says and does: the stop key, the menu's "Stop" and the phone's.
+fn stop_by_hand(shared: &Shared, signals: &mpsc::Sender<Signal>) {
+    // A stop ends a chess game too: no staying awake for the opponent's reply, and the game
+    // is forgotten.
+    shared.end_chess_game();
+    shared.is_chess_stopped.store(true, Ordering::SeqCst);
+    // The conductor only stops when the process exits.
+    let _ = signals.send(Signal::StopKey);
+}
+
 /// How often the cursor's mood and voice level are brought up to date: about 30 times a
 /// second, so the level moves with the syllables.
 const MOOD_INTERVAL: Duration = Duration::from_millis(33);
@@ -920,8 +1268,13 @@ const MOOD_INTERVAL: Duration = Duration::from_millis(33);
 const LEVEL_STEP: f64 = 0.02;
 
 /// Keeps the cursor showing what the assistant is doing: listening as soon as the person is
-/// heard, otherwise looking, acting, speaking, thinking or idle.
-fn spawn_cursor_mood(overlay: OverlayHandle, shared: Arc<Shared>, playback: Option<osd_audio::Playback>) {
+/// heard, otherwise looking, acting, speaking, thinking or idle. The phone is told the same.
+fn spawn_cursor_mood(
+    overlay: OverlayHandle,
+    shared: Arc<Shared>,
+    is_ready: Arc<AtomicBool>,
+    playback: Option<osd_audio::Playback>,
+) {
     std::thread::spawn(move || {
         let mut shown = Mood::default();
         let (mut level, mut sent_level) = (0.0, 0.0);
@@ -940,6 +1293,11 @@ fn spawn_cursor_mood(overlay: OverlayHandle, shared: Arc<Shared>, playback: Opti
                 shown = mood;
                 overlay.set_cursor_mood(mood);
             }
+            shared.hub.set_state(state_for_phone(
+                mood,
+                is_ready.load(Ordering::SeqCst),
+                shared.is_asleep.load(Ordering::SeqCst),
+            ));
             let heard = match mood {
                 Mood::Listening => f32::from_bits(shared.microphone_level.load(Ordering::Relaxed)),
                 Mood::Speaking => playback.as_ref().map_or(0.0, osd_audio::Playback::level),
@@ -954,6 +1312,19 @@ fn spawn_cursor_mood(overlay: OverlayHandle, shared: Arc<Shared>, playback: Opti
     });
 }
 
+/// What the phone is told of what the assistant is doing.
+fn state_for_phone(mood: Mood, is_ready: bool, is_asleep: bool) -> State {
+    match mood {
+        _ if !is_ready => State::Starting,
+        Mood::Listening => State::Listening,
+        Mood::Looking | Mood::Acting => State::Acting,
+        Mood::Speaking => State::Speaking,
+        Mood::Thinking => State::Thinking,
+        Mood::Idle if is_asleep => State::Asleep,
+        Mood::Idle => State::Idle,
+    }
+}
+
 /// How long `fill #N` waits for the clicked field to report the typing focus.
 const FOCUS_WAIT: Duration = Duration::from_millis(600);
 
@@ -966,7 +1337,7 @@ fn spawn_task_hud(overlay: OverlayHandle, shared: Arc<Shared>) {
         let mut shown: Option<osd_engine::task_hud::Hud> = None;
         loop {
             std::thread::sleep(HUD_INTERVAL);
-            let hud = osd_engine::task_hud::hud(&shared.task(), shared.now());
+            let hud = shared.hud();
             if hud == shown {
                 continue;
             }
@@ -985,13 +1356,14 @@ fn spawn_task_hud(overlay: OverlayHandle, shared: Arc<Shared>) {
 /// How often the task pill is brought up to date: its clock shows seconds.
 const HUD_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Shows each written reply sent to the returned queue as a caption on a picture of `width`
-/// x `height` pixels, until it has had time to be read or a newer one replaces it.
-fn spawn_reply_captions(overlay: OverlayHandle, width: f64, height: f64) -> mpsc::Sender<String> {
+/// Shows each written reply sent to the returned queue as a caption on the main display, until
+/// it has had time to be read or a newer one replaces it.
+fn spawn_reply_captions(overlay: OverlayHandle, shared: Arc<Shared>) -> mpsc::Sender<String> {
     let (captions, queue) = mpsc::channel::<String>();
     std::thread::spawn(move || {
         let mut next = queue.recv().ok();
         while let Some(text) = next.take() {
+            let (width, height) = shared.displays().main().picture_size();
             let Some(command) = osd_overlay::caption::caption(&text, width, height) else {
                 next = queue.recv().ok();
                 continue;
@@ -1015,14 +1387,37 @@ fn spawn_reply_captions(overlay: OverlayHandle, width: f64, height: f64) -> mpsc
 /// Sets whether replies are spoken or written, at the request of `by`, and keeps the choice
 /// for the next launch. Returns true when it changed.
 fn switch_reply_mode(shared: &Shared, mode: ReplyMode, by: &str) -> bool {
-    if !shared.reply_mode.set(mode) {
+    let is_new_choice = shared.chosen_reply_mode.set(mode);
+    if !shared.reply_mode.set(mode) && !is_new_choice {
         return false;
     }
     session_log::record("reply mode", &format!("{} by {by}", mode.word()));
-    if let Err(error) = reply_setting::save(|| shared.reply_mode.get()) {
+    if let Err(error) = reply_setting::save(|| shared.chosen_reply_mode.get()) {
         tracing::warn!(%error, "the reply mode could not be saved");
     }
     true
+}
+
+/// Sets whether risky clicks wait for the person to allow them, and keeps the choice for the
+/// next launch.
+fn switch_asking_first(shared: &Shared, is_on: bool) {
+    shared.asks_first.store(is_on, Ordering::SeqCst);
+    session_log::record("ask first", if is_on { "turned on" } else { "turned off" });
+    save_switch(switches::ASK_FIRST, || shared.asks_first.load(Ordering::SeqCst));
+}
+
+/// Sets whether what happens is written into the memory, and keeps the choice for the next
+/// launch.
+fn switch_memory(memory: &Memory, is_on: bool) {
+    memory.switch(is_on);
+    session_log::record("memory", if is_on { "turned on" } else { "turned off" });
+    save_switch(switches::REMEMBER, || memory.is_on());
+}
+
+fn save_switch(switch: Switch, current: impl FnOnce() -> bool) {
+    if let Err(error) = switch.save(current) {
+        tracing::warn!(%error, ?switch, "the choice could not be saved");
+    }
 }
 
 /// Sets the tutor mode, at the request of `by`, and keeps the choice for the next launch.
@@ -1074,9 +1469,7 @@ impl Conductor {
 /// What the model is told when it names a grid: how it reads, so it can check it once.
 fn grid_note(name: &str, grid: &osd_command::grid::Grid) -> String {
     let corner = if grid.is_flipped { "top-right" } else { "bottom-left" };
-    let center = |cell: &str| {
-        grid.cell_center(cell).map_or_else(String::new, |point| format!("{:.0},{:.0}", point.x, point.y))
-    };
+    let center = |cell: &str| grid.cell_center(cell).map_or_else(String::new, |point| format!("{point:.0}"));
     let last_letter = char::from_u32(u32::from('a') + grid.columns.saturating_sub(1)).unwrap_or('z');
     let last = format!("{last_letter}{}", grid.rows);
     format!(
@@ -1120,7 +1513,7 @@ fn spawn_screen_watch(
 /// time limit, a dropped network) a new one is started on the same channels; the process
 /// exits when the app closes its side or the connection keeps failing.
 fn spawn_network(
-    config: RealtimeConfig,
+    brain: BrainConfig,
     reply_mode: SharedReplyMode,
     mut inputs: UnboundedReceiver<EngineInput>,
     should_renew: bool,
@@ -1130,24 +1523,27 @@ fn spawn_network(
 ) {
     std::thread::spawn(move || {
         // `failure` is `None` for a session the app ended itself.
-        let stop = |failure: Option<&str>| -> ! {
+        let stop = |failure: Option<Failed>| -> ! {
             // With no session behind them, running and queued commands must stop at once.
             IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
             cancel.store(true, Ordering::SeqCst);
             release(&executor);
             match failure {
-                Some(reason) => exit_on_failure(reason),
+                Some(failed) => {
+                    session_log::record("error", &format!("session failed: {}", failed.reason));
+                    tracing::error!(reason = failed.reason, "session failed");
+                    exit_on_failure(&failed)
+                }
                 None => exit_process(0),
             }
         };
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => runtime,
-            Err(error) => {
-                let reason = batch::without_key(&error.to_string());
-                session_log::record("error", &format!("session failed: {reason}"));
-                tracing::error!(reason, "session failed");
-                stop(Some(&reason));
-            }
+            Err(error) => stop(Some(error.to_string().into())),
+        };
+        let mut brain = match runtime.block_on(Brain::start(brain, reply_mode)) {
+            Ok(brain) => brain,
+            Err(error) => stop(Some(error.into())),
         };
         let mut has_worked = false;
         let mut failures = 0_u32;
@@ -1157,23 +1553,19 @@ fn spawn_network(
             // ahead of the notice that it ended.
             let event_signals = signals.clone();
             let mut on_event = move |event| event_signals.send(Signal::Engine(event)).is_ok();
-            let result = runtime.block_on(osd_engine::realtime::run_session(
-                config.clone(),
-                reply_mode.clone(),
-                &mut inputs,
-                &mut on_event,
-            ));
-            let is_planned = matches!(result, Ok(SessionEnd::TimeLimit));
-            let reason = match result {
+            let result = runtime.block_on(brain.run_session(&mut inputs, &mut on_event));
+            let is_planned = matches!(result, Ok(SessionEnd::Renewal));
+            // The models were tried for long enough: another session would only be deaf.
+            let is_final = matches!(result, Err(EngineError::Speech(_)));
+            let failed = match result {
                 Ok(SessionEnd::InputsClosed) => {
                     session_log::record("end", "the app closed the session");
                     tracing::info!("session ended");
                     stop(None);
                 }
-                Ok(SessionEnd::TimeLimit) => "the session reached its time limit".to_owned(),
-                Ok(SessionEnd::ServerClosed) => "the service closed the connection".to_owned(),
-                // A service message can quote part of a refused key.
-                Err(error) => batch::without_key(&error.to_string()),
+                Ok(SessionEnd::Renewal) => "it is time for a new session".to_owned().into(),
+                Ok(SessionEnd::ServerClosed) => "the service closed the connection".to_owned().into(),
+                Err(error) => Failed::from(error),
             };
             if is_planned || started.elapsed() >= HEALTHY_CONNECTION {
                 has_worked = true;
@@ -1183,18 +1575,19 @@ fn spawn_network(
             }
             // A session that never worked is a setup problem (a bad key, no network): retrying
             // would only delay the message.
-            let delay = match (should_renew, is_planned, has_worked) {
+            let delay = match (should_renew && !is_final, is_planned, has_worked) {
                 (false, _, _) | (true, false, false) => None,
                 (true, true, _) => Some(Duration::ZERO),
                 (true, false, true) => batch::reconnect_delay(failures),
             };
-            let Some(delay) = delay else {
-                session_log::record("error", &format!("session failed: {reason}"));
-                tracing::error!(reason, "session failed");
-                stop(Some(&reason));
-            };
+            let Some(delay) = delay else { stop(Some(failed)) };
+            let reason = failed.reason;
             session_log::record("reconnect", &reason);
-            tracing::warn!(reason, "renewing the session");
+            if is_planned {
+                tracing::info!(reason, "renewing the session");
+            } else {
+                tracing::warn!(reason, "renewing the session");
+            }
             // The conductor only stops when the process exits.
             let _ = signals.send(Signal::Reconnecting);
             std::thread::sleep(delay);
@@ -1227,12 +1620,14 @@ fn refuse_protected_app() -> Result<(), String> {
 }
 
 /// The chess board a grid covers, in picture pixels.
-fn board_box_of(grid: &osd_command::grid::Grid) -> osd_chess::board_finder::BoardBox {
-    osd_chess::board_finder::BoardBox {
-        left: grid.top_left.x,
-        top: grid.top_left.y,
-        size: (grid.bottom_right.x - grid.top_left.x).min(grid.bottom_right.y - grid.top_left.y),
-    }
+fn board_place_of(grid: &osd_command::grid::Grid) -> BoardPlace {
+    let (top_left, bottom_right) = (grid.top_left.in_picture(), grid.bottom_right.in_picture());
+    let shape = osd_chess::board_finder::BoardBox {
+        left: top_left.x,
+        top: top_left.y,
+        size: (bottom_right.x - top_left.x).min(bottom_right.y - top_left.y),
+    };
+    BoardPlace { display: grid.top_left.display(), shape }
 }
 
 /// Raw pixels as the chess code reads them.
@@ -1284,12 +1679,23 @@ impl Ending {
     /// What the process does once its session ended this way.
     fn end_process(self) {
         match self {
-            Self::Failed(reason) => exit_on_failure(&reason),
+            Self::Failed(reason) => exit_on_failure(&reason.into()),
             Self::Exit(status) => exit_process(status),
-            // The app returns on its own; added servers must not outlive it.
-            Self::Closed => osd_mcp::kill_all(),
+            // The app returns on its own; what would live on must not outlive it.
+            Self::Closed => {
+                osd_mcp::kill_all();
+                osd_remote::close_tunnels();
+            }
         }
     }
+}
+
+/// What another model takes up once it is chosen.
+enum Undone {
+    /// The task, which is paused until then.
+    Task,
+    /// What the person asked.
+    Request(String),
 }
 
 /// Reacts to the model's events.
@@ -1327,6 +1733,18 @@ struct Conductor {
     /// The tutor mode the session's instructions were written for; `None` when lessons are
     /// not offered.
     instructed_tutor_mode: Option<TutorMode>,
+    /// The journal, unless it is turned off.
+    memory: Option<Memory>,
+    /// The models of which one answers; `None` with a realtime model.
+    brains: Option<Arc<Brains>>,
+    /// What the person wrote on their phone while there was no session to ask.
+    unasked: Vec<String>,
+    /// What the person said or wrote last.
+    last_words: String,
+    /// What the model could not do any more, because it lets nobody in.
+    undone: Option<Undone>,
+    /// Shows at the Mac whether it is used from the phone.
+    show_phone_use: fn(bool),
 }
 
 impl Conductor {
@@ -1347,6 +1765,7 @@ impl Conductor {
                     self.is_reply_interrupted = false;
                     self.call_turns.clear();
                     spoken.clear();
+                    self.shared.hub.set_reply("");
                     had_call = false;
                     // A reply cut off while speaking says nothing about the next one.
                     had_audio = false;
@@ -1379,12 +1798,21 @@ impl Conductor {
                 Signal::StopKey => {
                     session_log::record("stop", "asked for by the keyboard or the menu bar");
                     tracing::info!("stopped by the person");
-                    // Stopping everything stops the task too, so nothing nudges it on.
-                    self.shared.task().stop_by_person(self.shared.now());
-                    self.interrupt();
-                    if let Some(board) = &self.board {
-                        board.hide();
-                    }
+                    self.stop_everything();
+                    continue;
+                }
+                Signal::Forget => {
+                    // What was going on is part of what is forgotten.
+                    self.stop_everything();
+                    self.last_words.clear();
+                    self.transcript.clear();
+                    self.shared.hub.forget();
+                    let outcome = match self.memory.as_ref().map_or(Ok(()), Memory::forget) {
+                        Ok(()) => "everything was forgotten".to_owned(),
+                        Err(error) => format!("could not be erased: {error}"),
+                    };
+                    session_log::record("memory", &outcome);
+                    self.shared.send(EngineInput::StartOver);
                     continue;
                 }
                 Signal::TakenOver { at } => {
@@ -1392,13 +1820,31 @@ impl Conductor {
                         session_log::record("task", "a click on the menu bar is not taking over");
                         continue;
                     }
-                    if self.shared.task().take_over(self.shared.now()) {
-                        session_log::record("task", "paused: the person took over the keyboard or mouse");
-                        // What the assistant was doing stops with it, clicks and keys included,
-                        // and the person hears why it went quiet.
-                        self.interrupt();
-                        self.follow_nudge(Nudge::Tell(TAKEN_OVER.to_owned()));
+                    self.hand_over();
+                    continue;
+                }
+                Signal::Asked(text) => {
+                    self.go_on_phone();
+                    print_line("You", &text);
+                    self.shared.hub.say(Speaker::Person, &text);
+                    if self.is_ready.load(Ordering::SeqCst) {
+                        self.on_written(text);
+                    } else {
+                        self.unasked.push(text);
                     }
+                    continue;
+                }
+                Signal::PhoneActs(free) => {
+                    self.go_on_phone();
+                    if self.is_busy() {
+                        self.hand_over();
+                    }
+                    // Nobody waits any more when it took too long.
+                    let _ = free.send(());
+                    continue;
+                }
+                Signal::BackAtMac => {
+                    self.come_back_to_mac();
                     continue;
                 }
                 Signal::TaskToggle(shown) => {
@@ -1438,10 +1884,13 @@ impl Conductor {
                     self.is_ready.store(true, Ordering::SeqCst);
                     tracing::info!("ready");
                     session_log::record("ready", "");
-                    // The person chose written replies: each connection is told. Without sound
-                    // (evaluations) the model is not, so their prompts stay as they were.
+                    // The person chose written replies, or reads them on their phone: each
+                    // connection is told. Without sound (evaluations) the model is not, so their
+                    // prompts stay as they were.
                     let mode = self.shared.reply_mode.get();
-                    if mode == ReplyMode::Text && !self.options.no_audio {
+                    if self.shared.is_on_phone.load(Ordering::SeqCst) {
+                        self.shared.send(EngineInput::Context(ON_PHONE.to_owned()));
+                    } else if mode == ReplyMode::Text && !self.options.no_audio {
                         self.shared.send(EngineInput::Context(mode.note().to_owned()));
                     }
                     // Every connection reads the instructions written at start; a mode changed
@@ -1450,11 +1899,19 @@ impl Conductor {
                     if self.instructed_tutor_mode.is_some_and(|instructed| instructed != tutor) {
                         self.shared.send(EngineInput::Context(tutor_mode::changed_note(tutor)));
                     }
+                    let journal = self.memory.as_ref().and_then(Memory::context);
                     if std::mem::replace(&mut self.has_started, true) {
                         // A renewed session: give it the recent conversation and the open task's
                         // card, then the screen.
                         let card = self.shared.task().card_for_renewal(self.shared.now());
-                        if let Some(context) = batch::renewal_context(self.transcript.as_context(), card) {
+                        // The journal has the end of the conversation, if it is written.
+                        let is_written = journal.is_some() && self.memory.as_ref().is_some_and(Memory::is_on);
+                        let recent = (!is_written).then(|| self.transcript.as_context()).flatten();
+                        let conversation = [journal, recent]
+                            .into_iter()
+                            .flatten()
+                            .reduce(|journal, recent| format!("{journal}\n\n{recent}"));
+                        if let Some(context) = batch::renewal_context(conversation, card) {
                             session_log::record("renewal", "handed the conversation and the task");
                             self.shared.send(EngineInput::Context(context));
                         }
@@ -1463,14 +1920,21 @@ impl Conductor {
                             arm_task_check(&self.signals, TASK_RETRY);
                         }
                         self.send_work(Work::Picture);
+                        self.ask_unasked();
                         continue;
                     }
+                    if let Some(journal) = journal {
+                        self.shared.send(EngineInput::Context(journal));
+                    }
                     self.send_work(Work::Picture);
-                    if let Some(text) = self.options.say.clone() {
-                        session_log::record("typed", &text);
-                        self.transcript.push("User", &text);
-                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
-                        self.send_work(Work::Say(text));
+                    self.say_first();
+                    self.ask_unasked();
+                }
+                EngineEvent::Preparing(stage) => {
+                    self.shared.set_preparation(stage);
+                    if stage == Preparation::Done {
+                        session_log::record("ready", "to hear and to speak");
+                        self.say_first();
                     }
                 }
                 EngineEvent::SpeechStarted => {
@@ -1491,15 +1955,19 @@ impl Conductor {
                         playback.push(&samples);
                     }
                 }
-                EngineEvent::AssistantText(text) => spoken.push_str(&text),
+                EngineEvent::AssistantText(text) => {
+                    spoken.push_str(&text);
+                    self.shared.hub.set_reply(&spoken);
+                }
                 EngineEvent::UserText { item_id, text } => {
-                    session_log::record("you", text.trim());
+                    session_log::record("you", &osd_memory::without_password(text.trim()));
                     let step = self.gate.on_transcript(&item_id, &text);
                     // Noise that was heard as a word is not part of the conversation.
                     let is_noise =
                         matches!(step, gate::Step::Resume { discard: Some(_), .. } | gate::Step::Discard(_));
                     if !is_noise {
-                        self.transcript.push("User", &text);
+                        self.take_note(&text);
+                        self.shared.hub.say(Speaker::Person, &text);
                         print_line("You", text.trim());
                     }
                     // "Stop", "pause" or "continue" about an open task acts at once, without
@@ -1579,6 +2047,9 @@ impl Conductor {
                     // A reply cancelled as it starts is not the one being waited for.
                     if !is_cancelled {
                         self.shared.is_reply_expected.store(false, Ordering::SeqCst);
+                        if let Some(memory) = &self.memory {
+                            memory.was_told();
+                        }
                     }
                     // A reply requested before the interruption is cancelled as it starts;
                     // anything it still sends belongs to the turn before.
@@ -1586,44 +2057,24 @@ impl Conductor {
                 }
                 EngineEvent::ToolCall { call_id, name, arguments } if name == tutor_mode::TOOL_NAME => {
                     had_call = true;
-                    let turn = self.turn_of(&call_id);
-                    self.call_turns.remove(&call_id);
-                    let should_reply = expects_reply_for_call(turn, self.shared.turn());
-                    let report = if should_reply {
-                        self.answer_tutor_mode(&arguments)
-                    } else {
-                        format!("Not done: {}.", batch::INTERRUPTED)
-                    };
-                    if should_reply {
-                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
-                    }
-                    self.shared.send(EngineInput::CallResult {
-                        call_id,
-                        report,
-                        picture: None,
-                        zoom: None,
-                        should_reply,
-                    });
+                    self.answer_here(call_id, |conductor| conductor.answer_tutor_mode(&arguments));
                 }
                 EngineEvent::ToolCall { call_id, name, arguments } if name == reply_mode::TOOL_NAME => {
                     had_call = true;
-                    let turn = self.turn_of(&call_id);
-                    self.call_turns.remove(&call_id);
-                    let should_reply = expects_reply_for_call(turn, self.shared.turn());
-                    let report = if should_reply {
-                        self.answer_reply_mode(&arguments)
-                    } else {
-                        format!("Not done: {}.", batch::INTERRUPTED)
-                    };
-                    if should_reply {
-                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
-                    }
-                    self.shared.send(EngineInput::CallResult {
-                        call_id,
-                        report,
-                        picture: None,
-                        zoom: None,
-                        should_reply,
+                    self.answer_here(call_id, |conductor| conductor.answer_reply_mode(&arguments));
+                }
+                EngineEvent::ToolCall { call_id, name, arguments } if name == calculator::TOOL_NAME => {
+                    had_call = true;
+                    self.answer_here(call_id, |_| calculator::answer(&arguments));
+                }
+                EngineEvent::ToolCall { call_id, name, arguments }
+                    if name == osd_memory::RECALL_TOOL || name == osd_memory::REMEMBER_TOOL =>
+                {
+                    had_call = true;
+                    session_log::record("memory", &name);
+                    self.answer_here(call_id, |conductor| match &conductor.memory {
+                        Some(memory) => memory.answer(&name, &arguments),
+                        None => "The journal is not available in this session.".to_owned(),
                     });
                 }
                 EngineEvent::ToolCall { call_id, name, arguments }
@@ -1663,10 +2114,14 @@ impl Conductor {
                     if did_speak {
                         session_log::record("assistant", spoken.trim());
                         self.transcript.push("Assistant", &spoken);
+                        self.remember(Event::Answered(&spoken));
+                        self.shared.hub.say(Speaker::Assistant, &spoken);
                         print_line("OpenSkyDrive", spoken.trim());
-                        // A written reply is shown on the screen, unless it was stopped.
+                        // A written reply is shown on the screen, unless it was stopped or is
+                        // read on the phone.
                         if was_written
                             && status != "cancelled"
+                            && !self.shared.is_on_phone.load(Ordering::SeqCst)
                             && let Some(captions) = &self.captions
                         {
                             let _ = captions.send(spoken.trim().to_owned());
@@ -1722,7 +2177,51 @@ impl Conductor {
                     return Ending::Failed(format!("the service rejected the session: {message}"));
                 }
                 EngineEvent::Usage(usage) => {
-                    self.meter.add(&self.options.model, &osd_engine::cost::Usage::Reply(usage));
+                    let model = match &self.brains {
+                        Some(brains) => brains.answering(),
+                        None => self.options.model().to_owned(),
+                    };
+                    // A model of a ChatGPT plan is paid for with the plan.
+                    if Kind::of(&model) != Kind::ChatGpt {
+                        self.meter.add(&model, &osd_engine::cost::Usage::Reply(usage));
+                    }
+                }
+                EngineEvent::Switched(model) => {
+                    session_log::record("brain", &format!("{model} answers from now on"));
+                    if let Some(brains) = &self.brains {
+                        brains.switched(&model);
+                    }
+                    // Both are seen to when the next session is ready.
+                    match self.undone.take() {
+                        Some(Undone::Task) => {
+                            self.shared.task().resume_by_person(self.shared.now());
+                        }
+                        Some(Undone::Request(words)) => self.unasked.push(words),
+                        None => {}
+                    }
+                }
+                EngineEvent::NotSwitched { model, failure } => {
+                    session_log::record("brain", &format!("{model} cannot answer: {failure}"));
+                    if let Some(brains) = &self.brains {
+                        brains.not_switched(&model, failure);
+                    }
+                }
+                EngineEvent::ShutOut(failure) => {
+                    let is_task_running = self.shared.task().is_running();
+                    self.undone = Some(if is_task_running {
+                        // Reminded of it, the model could only refuse again.
+                        self.shared.task().pause_for_person(self.shared.now());
+                        Undone::Task
+                    } else {
+                        Undone::Request(self.last_words.clone())
+                    });
+                    // On their phone the person reads why, and nobody is here to answer a dialog.
+                    if let Some(brains) = &self.brains
+                        && failure == Failure::PlanUsedUp
+                        && !self.shared.is_on_phone.load(Ordering::SeqCst)
+                    {
+                        brains.plan_used_up();
+                    }
                 }
                 EngineEvent::TranscriptionUsage(usage) => {
                     let model = osd_engine::cost::TRANSCRIPTION_MODEL;
@@ -1745,6 +2244,142 @@ impl Conductor {
             }
         }
         Ending::Closed
+    }
+
+    /// Stops what is said and done, the task with it, so that nothing nudges it on.
+    fn stop_everything(&mut self) {
+        self.unasked.clear();
+        self.undone = None;
+        self.shared.task().stop_by_person(self.shared.now());
+        self.interrupt();
+        if let Some(board) = &self.board {
+            board.hide();
+        }
+    }
+
+    fn remember(&self, event: Event<'_>) {
+        if let Some(memory) = &self.memory {
+            memory.record(event);
+        }
+    }
+
+    /// The person uses the Mac from their phone from here on. The model is told once there is a
+    /// session to tell it.
+    fn go_on_phone(&mut self) {
+        if self.shared.is_on_phone.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        session_log::record("phone", "the person uses the Mac from their phone");
+        (self.show_phone_use)(true);
+        self.shared.reply_mode.set(ReplyMode::Text);
+        if self.is_ready.load(Ordering::SeqCst) {
+            self.shared.send(EngineInput::Context(ON_PHONE.to_owned()));
+        }
+    }
+
+    /// The person is at the Mac again.
+    fn come_back_to_mac(&mut self) {
+        if !self.shared.is_on_phone.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        session_log::record("phone", "the person is back at the Mac");
+        (self.show_phone_use)(false);
+        let mode = self.shared.chosen_reply_mode.get();
+        self.shared.reply_mode.set(mode);
+        if self.is_ready.load(Ordering::SeqCst) {
+            self.shared.send(EngineInput::Context(format!("{BACK_AT_MAC} {}", mode.note())));
+        }
+    }
+
+    /// Pauses the running task, if there is one, for a person who took the keyboard or mouse.
+    /// What the assistant was doing stops with it, clicks and keys included, and the person is
+    /// told why it went quiet.
+    fn hand_over(&mut self) {
+        if self.shared.task().take_over(self.shared.now()) {
+            session_log::record("task", "paused: the person took over the keyboard or mouse");
+            self.interrupt();
+            self.follow_nudge(Nudge::Tell(TAKEN_OVER.to_owned()));
+        }
+    }
+
+    /// Takes in what the person wrote, as their spoken words are taken in: it comes before
+    /// whatever is going on, and is answered with the screen as it is now.
+    fn on_written(&mut self, text: String) {
+        self.write_down(&text);
+        let is_answer = self.shared.task().is_awaiting_answer();
+        if is_answer {
+            self.shared.task().answer_heard();
+        } else if let Some(word) = task_words::task_word(&text)
+            && self.shared.task().is_open()
+        {
+            session_log::record("task", &format!("the person wrote {word:?}"));
+            if self.on_task_word(word, None) {
+                return;
+            }
+        }
+        self.shared.task().pause_for_person(self.shared.now());
+        if self.is_busy() {
+            self.interrupt();
+        } else {
+            self.send_work(Work::Picture);
+        }
+        self.say(text);
+    }
+
+    /// Asks what the person wrote while there was no session to ask.
+    fn ask_unasked(&mut self) {
+        let text = std::mem::take(&mut self.unasked).join("\n");
+        if !text.is_empty() {
+            self.on_written(text);
+        }
+    }
+
+    /// Asks for what `--say` names, once the answer can be heard.
+    fn say_first(&mut self) {
+        if self.shared.preparation().0 == Preparation::Done
+            && let Some(text) = self.options.say.take()
+        {
+            self.write_down(&text);
+            self.say(text);
+        }
+    }
+
+    fn write_down(&mut self, text: &str) {
+        session_log::record("typed", &osd_memory::without_password(text));
+        self.take_note(text);
+    }
+
+    /// Keeps what the person said or wrote.
+    fn take_note(&mut self, text: &str) {
+        self.transcript.push("User", text);
+        self.remember(Event::Asked(text));
+        text.clone_into(&mut self.last_words);
+        self.undone = None;
+    }
+
+    /// Hands the model what the person wrote and has it answer.
+    fn say(&self, text: String) {
+        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+        self.send_work(Work::Say(text));
+    }
+
+    /// Answers a call that needs neither the screen nor the worker with what `answer` gives,
+    /// unless the person has spoken since it was made.
+    fn answer_here(&mut self, call_id: String, answer: impl FnOnce(&Self) -> String) {
+        let turn = self.turn_of(&call_id);
+        self.call_turns.remove(&call_id);
+        let should_reply = expects_reply_for_call(turn, self.shared.turn());
+        let report = if should_reply { answer(self) } else { format!("Not done: {}.", batch::INTERRUPTED) };
+        if should_reply {
+            self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+        }
+        self.shared.send(EngineInput::CallResult {
+            call_id,
+            report,
+            picture: None,
+            zoom: None,
+            should_reply,
+        });
     }
 
     /// Marks shutdown, cancels any running command and lifts every held key and button.
@@ -2009,14 +2644,49 @@ struct Locator {
 /// Refused lookups in a row after which lookups are turned off for the session.
 const MAX_REFUSALS: u32 = 3;
 
+/// How large the picture of a display is, given its size in points: at most `picture_width`
+/// pixels wide.
+fn picture_size(picture_width: u32) -> impl Fn(f64, f64) -> (f64, f64) {
+    move |width, height| {
+        let (width, height) = osd_capture::picture_size(width, height, picture_width);
+        (f64::from(width), f64::from(height))
+    }
+}
+
+/// Takes in that a display was added, taken away, moved or resized: everything that goes by
+/// positions follows, and what is held down is let go of.
+fn follow_displays(shared: &Shared, executor: &SharedExecutor, overlay: OverlayHandle, picture_width: u32) {
+    let Some(displays) = shared.displays().changed(picture_size(picture_width)) else {
+        return;
+    };
+    session_log::record("displays", &displays.summary());
+    release(executor);
+    lock(executor).set_geometry(displays.geometry());
+    overlay.set_displays(displays.areas());
+    shared.set_displays(displays);
+}
+
+/// What the model is told when the main display is no longer as large as the instructions say.
+fn main_size_note((width, height): (f64, f64)) -> String {
+    format!(
+        "The displays have changed. The picture of the main display is now {width:.0} x {height:.0} pixels: positions in it run from 0,0 to {:.0},{:.0}.",
+        width - 1.0,
+        height - 1.0
+    )
+}
+
 /// Executes commands and takes pictures, one thing at a time.
 struct Worker {
     locator: Option<Locator>,
-    geometry: PictureGeometry,
     executor: SharedExecutor,
     overlay: OverlayHandle,
     shared: Arc<Shared>,
     picture_width: u32,
+    /// The size of the main display's picture in the instructions, which every conversation
+    /// begins with.
+    instructed_size: (f64, f64),
+    /// The size of it that the model was last told.
+    told_size: std::cell::Cell<(f64, f64)>,
     /// The controls the last `read` numbered, for `press #N`, `fill #N` and `pick #N`, and
     /// the process id of the app they belong to.
     refs: std::cell::RefCell<(runner::ReadFrom, Vec<osd_inspect::read::Ref>)>,
@@ -2055,6 +2725,8 @@ struct Worker {
     last_k_press: std::cell::Cell<Option<tutor::KeyPress>>,
     /// True while `explain` or a resume sends its own `k`, which is not the model's.
     is_pressing_own_k: std::cell::Cell<bool>,
+    /// The journal, unless it is turned off.
+    memory: Option<Memory>,
 }
 
 /// How watching the board for the opponent's reply ended.
@@ -2075,14 +2747,20 @@ enum WatchEnd {
 /// A chess move played whose reply is still to be seen: the board before it, and where.
 struct ChessWatch {
     play: osd_chess::Play,
-    board: osd_chess::board_finder::BoardBox,
+    board: BoardPlace,
     before: osd_chess::board_watch::BoardView,
+}
+
+/// Where a chess board is: the number of its display, and its square in the picture of it.
+#[derive(Debug, Clone, Copy)]
+struct BoardPlace {
+    display: u32,
+    shape: osd_chess::board_finder::BoardBox,
 }
 
 impl Worker {
     fn run(self, queue: mpsc::Receiver<Work>) {
-        let mut capturer: Option<ScreenCapturer> = None;
-        let mut detector = ChangeDetector::default();
+        let mut sight = Sight::new(&self.shared.displays());
         let mut pace = batch::WatchPace::default();
         let mut calls: HashMap<String, CallLog> = HashMap::new();
         for work in queue {
@@ -2092,13 +2770,17 @@ impl Worker {
                     self.shared.is_watch_queued.store(false, Ordering::SeqCst);
                 }
                 Work::Picture => {
-                    if let Some(frame) = self.capture(&mut capturer) {
-                        detector.remember(&frame);
-                        // The model's picture is what a `wait until changed` compares with.
+                    let look = self.look(&mut sight);
+                    if let Some(now) = self.known_now() {
+                        self.shared.send(EngineInput::Now(now));
+                    }
+                    if let Some(look) = look {
+                        let in_use = self.display_in_front();
+                        self.send_pictures(sight.hand_over(look, &[in_use], in_use));
+                        // The model's pictures are what a `wait until changed` compares with.
                         for log in calls.values_mut() {
-                            log.set_before(detector.last());
+                            log.set_before(sight.seen());
                         }
-                        self.shared.send(EngineInput::Picture(frame.jpeg));
                     }
                 }
                 Work::Watch => {
@@ -2107,12 +2789,11 @@ impl Worker {
                     if !calls.is_empty() || !pace.may_send() {
                         continue;
                     }
-                    let changed = self.capture(&mut capturer).filter(|frame| detector.is_new(frame));
+                    let changed = self.look(&mut sight).filter(|look| sight.has_news(look));
                     pace.record(changed.is_some());
-                    if let Some(frame) = changed {
-                        detector.remember(&frame);
+                    if let Some(look) = changed {
                         session_log::record("picture", "the screen changed");
-                        self.shared.send(EngineInput::Picture(frame.jpeg));
+                        self.send_pictures(sight.hand_over(look, &[], self.display_in_front()));
                     }
                 }
                 Work::Say(text) => self.shared.send(EngineInput::Text(text)),
@@ -2120,15 +2801,15 @@ impl Worker {
                 Work::Tool { call_id, name, arguments, turn }
                     if name == osd_chess::TOOL_NAME && self.chess.is_some() =>
                 {
-                    self.chess_move(call_id, &arguments, turn, &mut capturer, &mut detector);
+                    self.chess_move(call_id, &arguments, turn, &mut sight);
                 }
                 Work::Tool { call_id, name, arguments, turn }
                     if name == osd_board::TOOL_NAME || name == osd_board::lesson::EXPLAIN_TOOL =>
                 {
                     let report = if name == osd_board::TOOL_NAME {
-                        self.use_board(&arguments, turn, &mut capturer)
+                        self.use_board(&arguments, turn, &mut sight)
                     } else {
-                        self.explain(&arguments, turn, &mut capturer)
+                        self.explain(&arguments, turn, &mut sight)
                     };
                     let should_reply = !self.is_stale(turn);
                     self.shared.send(EngineInput::CallResult {
@@ -2170,9 +2851,9 @@ impl Worker {
                     // Sent even if the person has just started speaking: like any reply, its
                     // answer is paused or cut off for them by the gate.
                     // The reminder asks the model to look: it gets the screen as it is now.
-                    if let Some(frame) = self.capture(&mut capturer) {
-                        detector.remember(&frame);
-                        self.shared.send(EngineInput::Picture(frame.jpeg));
+                    if let Some(look) = self.look(&mut sight) {
+                        let in_use = self.display_in_front();
+                        self.send_pictures(sight.hand_over(look, &[in_use], in_use));
                     }
                     self.shared.send(EngineInput::Remind(text));
                 }
@@ -2184,18 +2865,20 @@ impl Worker {
                     }
                     let log = calls.entry(call_id).or_default();
                     if is_new_call {
-                        log.set_before(detector.last());
+                        log.set_before(sight.seen());
                     }
                     self.wait_while_held(turn);
                     // Asleep, nothing acts on the screen, whatever asked for it.
                     if self.is_stale(turn) || self.shared.is_asleep.load(Ordering::SeqCst) {
                         log.fail(batch::INTERRUPTED);
                     } else {
-                        self.run_line(&line, turn, log, &mut capturer);
+                        self.run_line(&line, turn, log, &mut sight);
                     }
                 }
                 Work::Reset => {
                     calls.clear();
+                    sight.forget();
+                    self.told_size.set(self.instructed_size);
                     self.forget_refs();
                     release(&self.executor);
                 }
@@ -2216,62 +2899,69 @@ impl Worker {
                     if !is_complete {
                         log.fail(batch::CUT_OFF);
                     }
-                    self.finish(call_id, turn, log, &mut capturer, &mut detector, None);
+                    self.finish(call_id, turn, log, &mut sight, None);
                 }
             }
         }
     }
 
-    /// Reports a finished batch to the model, with a picture taken after the screen settles.
+    /// Reports a finished batch to the model, with pictures taken after the screen settles.
     fn finish(
         &self,
         call_id: String,
         turn: u64,
         mut log: CallLog,
-        capturer: &mut Option<ScreenCapturer>,
-        detector: &mut ChangeDetector,
+        sight: &mut Sight,
         heading: Option<String>,
     ) {
         release(&self.executor);
         let waited = Instant::now();
-        let mut picture = self.settled_picture(turn, capturer);
+        let mut look = self.settled_look(turn, &log, sight);
         let waited = waited.elapsed();
         // The person may have started speaking during the settle or the capture. Their words
         // decide what happens next, so the model must not start replying over them.
         let is_stale = self.is_stale(turn);
         if is_stale {
             log.fail(batch::INTERRUPTED);
-            picture = None;
+            look = None;
         }
+        let in_use = self.displays_in_use(&log);
         // A click that changes nothing on screen has usually missed; the model is told, since
         // it otherwise goes on as if the click had worked.
-        let is_unchanged = picture.as_ref().is_some_and(|frame| detector.shows_the_same(frame));
+        let is_unchanged = look.as_ref().is_some_and(|look| {
+            in_use
+                .iter()
+                .all(|&number| look.of(number).is_some_and(|frame| sight.shows_the_same(number, frame)))
+        });
         if is_unchanged && log.has_clicked_cleanly() {
             log.set_screen_unchanged();
             session_log::record("click", "the screen looks the same as before it");
         }
-        let zoom = picture.as_ref().and(log.zoom()).and_then(|point| {
-            let region =
-                osd_capture::zoom_region(point.x, point.y, self.geometry.width, self.geometry.height);
-            let frame = self.capture_zoom(capturer, region)?;
-            log.set_zoom_note(batch::zoom_note(region));
+        let displays = self.shared.displays();
+        let zoom = look.as_ref().and(log.zoom()).and_then(|point| {
+            let (number, place) = (point.display(), point.in_picture());
+            let (width, height) = displays.get(number).ok()?.picture_size();
+            let region = osd_capture::zoom_region(place.x, place.y, width, height);
+            let frame = self.look_closer(number, region, sight)?;
+            log.set_zoom_note(batch::zoom_note(number, region));
             Some(frame.jpeg)
         });
+        let pictures = look.map(|look| sight.hand_over(look, &in_use, self.display_in_use(&log)));
         let pointer = lock(&self.executor).pointer_in_picture().ok();
-        let frontmost = osd_inspect::macos::frontmost_app().map(|app| app.name);
+        let frontmost = displays.app_in_front();
         session_log::record("front app", frontmost.as_deref().unwrap_or("unknown"));
         session_log::record(
             "result",
             &format!(
                 "{} picture {}",
                 log.summary(),
-                match picture {
-                    Some(_) => format!("sent after {:.2} s", waited.as_secs_f64()),
+                match pictures {
                     None => "not sent".to_owned(),
+                    Some(_) => format!("sent after {:.2} s", waited.as_secs_f64()),
                 }
             ),
         );
-        let mut report = log.report(pointer, picture.is_some(), frontmost.as_deref());
+        let mut report = log.report(pointer, pictures.is_some(), frontmost.as_deref());
         if let Some(heading) = heading {
             report = format!("{heading}\n\n{report}");
         }
@@ -2279,16 +2969,69 @@ impl Worker {
             report.push_str("\n\n");
             report.push_str(&card);
         }
+        let mut pictures = pictures.unwrap_or_default();
+        // The picture of the only display is a part of the result.
+        let only = if displays.is_single() { pictures.in_use.take() } else { None };
+        self.send_pictures(pictures);
         self.shared.send(EngineInput::CallResult {
             call_id,
             report,
-            picture: picture.map(|frame| {
-                detector.remember(&frame);
-                frame.jpeg
-            }),
+            picture: only.map(|picture| picture.jpeg),
             zoom,
             should_reply: !is_stale,
         });
+        if let Some(memory) = &self.memory {
+            memory.look();
+        }
+    }
+
+    /// What the model is told along with the person's words: what they did since it last heard
+    /// from them, and with several displays the window they mean when they name none.
+    fn known_now(&self) -> Option<String> {
+        let meanwhile = self.memory.as_ref().and_then(Memory::meanwhile);
+        let displays = self.shared.displays();
+        let front = if displays.is_single() { None } else { displays.app_in_front() };
+        let known: Vec<String> =
+            meanwhile.into_iter().chain(front.map(|app| format!("In front: {app}."))).collect();
+        (!known.is_empty()).then(|| known.join(" "))
+    }
+
+    /// Sends the model new pictures, that of the display in use last: a reply may be waiting
+    /// for it.
+    fn send_pictures(&self, pictures: NewPictures) {
+        let size = self.shared.displays().main().picture_size();
+        if self.told_size.replace(size) != size {
+            self.shared.send(EngineInput::Context(main_size_note(size)));
+        }
+        for picture in pictures.others {
+            self.shared.send(EngineInput::OtherDisplay(picture));
+        }
+        if let Some(picture) = pictures.in_use {
+            self.shared.send(EngineInput::Picture(picture));
+        }
+    }
+
+    /// The number of the display with the front window, where keys go.
+    fn display_in_front(&self) -> u32 {
+        self.shared.displays().with_front_window().number()
+    }
+
+    /// The display a call last worked on: where it used the pointer, or else the one with the
+    /// front window, where keys go.
+    fn display_in_use(&self, log: &CallLog) -> u32 {
+        log.pointed_at().unwrap_or_else(|| self.display_in_front())
+    }
+
+    /// The displays on which something may still be going on after a call.
+    fn displays_in_use(&self, log: &CallLog) -> Vec<u32> {
+        let front = self.display_in_front();
+        std::iter::once(front).chain(log.pointed_at().filter(|&pointed| pointed != front)).collect()
+    }
+
+    fn remember_opened(&self, target: &str) {
+        if let Some(memory) = &self.memory {
+            memory.record(Event::Opened(target));
+        }
     }
 
     /// Waits while the assistant is paused because of a sound. The pause ends when the sound
@@ -2308,14 +3051,15 @@ impl Worker {
         started.elapsed()
     }
 
-    /// Takes a fresh picture and asks the vision model where the described things are: one
+    /// Takes a fresh picture of `display` and asks the vision model where the described things are: one
     /// entry per target, `None` for one that is not visible. Runs after the protected-app
     /// check, so such a window is never sent.
     fn locate(
         &self,
         targets: &[String],
+        display: u32,
         turn: u64,
-        capturer: &mut Option<ScreenCapturer>,
+        sight: &mut Sight,
     ) -> Result<Vec<Option<(u32, u32)>>, String> {
         const UNAVAILABLE: &str = "finding things by description is not available in this session; do not use `find`, `click on`, `move on` or `drag on` again. Take positions from `inspect` boxes instead, and use `zoom` for small targets";
         let locator = self.locator.as_ref().ok_or(UNAVAILABLE)?;
@@ -2325,7 +3069,7 @@ impl Worker {
         if targets.is_empty() || targets.len() > osd_engine::locate::MAX_TARGETS {
             return Err(format!("name 1 to {} things, separated by `;`", osd_engine::locate::MAX_TARGETS));
         }
-        let frame = self.capture(capturer).ok_or("could not take a picture")?;
+        let frame = self.look_at(display, sight).ok_or("could not take a picture")?;
         // Taking the picture takes a moment; a person who spoke meanwhile does not want it sent.
         if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
             return Err(batch::INTERRUPTED.to_owned());
@@ -2396,7 +3140,7 @@ impl Worker {
         targets: &[String],
         turn: u64,
         log: &mut CallLog,
-        capturer: &mut Option<ScreenCapturer>,
+        sight: &mut Sight,
     ) -> Result<Command, String> {
         if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
             return Err(batch::INTERRUPTED.to_owned());
@@ -2405,13 +3149,11 @@ impl Worker {
         if lock(&self.executor).is_holding() {
             return Err("release what is held before aiming at a description".to_owned());
         }
-        if !log.is_untouched() {
-            // Earlier lines of this call may have changed the screen; look once it is still.
-            std::thread::sleep(SETTLE);
-        }
+        self.let_settle(turn, log, sight);
         let started = Instant::now();
         let pointer_before = lock(&self.executor).pointer_in_picture().map_err(|error| error.to_string())?;
-        let positions = self.locate(targets, turn, capturer)?;
+        let display = log.display();
+        let positions = self.locate(targets, display, turn, sight)?;
         // A sound during the lookup pauses the assistant like it does between lines.
         let paused_for = self.wait_while_held(turn);
         if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
@@ -2430,7 +3172,10 @@ impl Worker {
             return Err(batch::MOUSE_MOVED.to_owned());
         }
         refuse_protected_app()?;
-        let found = batch::aimed_points(targets, &positions)?;
+        let found: Vec<Point> = batch::aimed_points(targets, &positions)?
+            .into_iter()
+            .map(|at| Point::on_display(display, at.x, at.y))
+            .collect();
         let note = osd_engine::locate::describe(targets, &positions);
         // The log keeps counts only: descriptions name what is on the screen.
         session_log::record(
@@ -2447,27 +3192,13 @@ impl Worker {
         action.at(&found).ok_or_else(|| "the wrong number of things was described".to_owned())
     }
 
-    /// Takes an enlarged picture of `region`, under the same rule as [`Worker::capture`].
-    fn capture_zoom(&self, capturer: &Option<ScreenCapturer>, region: osd_capture::Region) -> Option<Frame> {
-        if self.shared.is_asleep.load(Ordering::SeqCst) || protected_frontmost_app().is_some() {
-            return None;
-        }
-        match capturer.as_ref()?.capture_region(region, true) {
-            Ok(frame) => Some(frame),
-            Err(error) => {
-                tracing::error!(%error, "could not take an enlarged picture");
-                None
-            }
-        }
-    }
-
     fn is_stale(&self, turn: u64) -> bool {
         turn != self.shared.turn()
     }
 
     /// Carries out a `board` call and returns the result for the model. A call from before
     /// the person spoke is not drawn.
-    fn use_board(&self, arguments: &str, turn: u64, capturer: &mut Option<ScreenCapturer>) -> String {
+    fn use_board(&self, arguments: &str, turn: u64, sight: &mut Sight) -> String {
         let Some(board) = &self.board else {
             return "The board is not available in this session.".to_owned();
         };
@@ -2493,7 +3224,7 @@ impl Worker {
             osd_board::Request::Point => return self.point(board, turn),
             osd_board::Request::Save => return self.save_notes(board, turn),
             osd_board::Request::Frame { title, marks } => {
-                return self.show_frame(board, title, marks, turn, capturer);
+                return self.show_frame(board, title, marks, turn, sight);
             }
             osd_board::Request::Close { resume_video } => (osd_board::BoardCall::Close, resume_video),
             osd_board::Request::Draw(call @ (osd_board::BoardCall::Back | osd_board::BoardCall::Clear))
@@ -2526,7 +3257,7 @@ impl Worker {
             .unwrap_or_default();
         session_log::record("board", &format!("{action}: {}{timing}", outcome.text));
         if action == "close"
-            && let Some(note) = self.end_lesson(resume_video, turn, capturer)
+            && let Some(note) = self.end_lesson(resume_video, turn, sight)
         {
             return format!("{} {note}", outcome.text);
         }
@@ -2586,14 +3317,7 @@ impl Worker {
     /// `play`, the move is then played like an `act` line, with every check one has, the
     /// opponent's reply is waited for on the board, and the result goes back as a batch's
     /// does, with a picture: one call per move instead of two.
-    fn chess_move(
-        &self,
-        call_id: String,
-        arguments: &str,
-        turn: u64,
-        capturer: &mut Option<ScreenCapturer>,
-        detector: &mut ChangeDetector,
-    ) {
+    fn chess_move(&self, call_id: String, arguments: &str, turn: u64, sight: &mut Sight) {
         let Some(chess) = &self.chess else { return };
         let should_stop = || self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst);
         let send_report = |report: String| {
@@ -2647,8 +3371,8 @@ impl Worker {
             }
             self.shared.has_person_typed.store(false, Ordering::SeqCst);
             let mut log = CallLog::default();
-            log.set_before(detector.last());
-            match self.watch_for_reply(&watch.play, &watch.board, &watch.before, turn, &mut log, capturer) {
+            log.set_before(sight.seen());
+            match self.watch_for_reply(&watch.play, &watch.board, &watch.before, turn, &mut log, sight) {
                 WatchEnd::Seen(reply) => {
                     chess.borrow_mut().record(&watch.play, Some(reply));
                     played.push(format!("{} {}", watch.play.written(), watch.play.written_reply(reply)));
@@ -2659,7 +3383,7 @@ impl Worker {
                             "The opponent replied {}: the game is over.",
                             watch.play.written_reply(reply)
                         );
-                        return self.finish(call_id, turn, log, capturer, detector, Some(report));
+                        return self.finish(call_id, turn, log, sight, Some(report));
                     }
                     self.shared.note_chess_progress();
                 }
@@ -2669,7 +3393,7 @@ impl Worker {
                     } else if log.has_failed() {
                         self.shared.end_chess_game();
                     }
-                    return self.finish(call_id, turn, log, capturer, detector, None);
+                    return self.finish(call_id, turn, log, sight, None);
                 }
             }
         }
@@ -2711,7 +3435,8 @@ impl Worker {
             // One picture before the move, without the pointer: it shows whether the board is
             // still where its grid says, finds it when not (the first time, a window moved, a new
             // game as the other colour), and is what the reply is compared with.
-            let pixels = match self.board_pixels(capturer) {
+            let display = self.display_in_front();
+            let pixels = match self.board_pixels(display, sight) {
                 Ok(pixels) => pixels,
                 Err(reason) => {
                     self.shared.end_chess_game();
@@ -2721,16 +3446,17 @@ impl Worker {
             let picture = picture_of(&pixels);
             let mut found_note = None;
             let stored = self.grids.borrow().get(&play.board).copied();
-            let is_board_in_place = stored.is_some_and(|grid| {
-                grid.is_flipped == play.is_flipped
-                    && osd_chess::board_finder::is_board_at(&picture, &board_box_of(&grid))
+            let stored_here = stored
+                .filter(|grid| grid.is_flipped == play.is_flipped && grid.top_left.display() == display);
+            let is_board_in_place = stored_here.is_some_and(|grid| {
+                osd_chess::board_finder::is_board_at(&picture, &board_place_of(&grid).shape)
             });
             if !is_board_in_place {
-                match self.set_board_from(&picture, &play) {
+                match self.set_board_from(&picture, display, &play) {
                     Ok(note) => found_note = Some(note),
                     // A grid the model set may fit a board the finder cannot see (a low-contrast
                     // theme, a border): it is used as it is.
-                    Err(reason) if stored.is_some_and(|grid| grid.is_flipped == play.is_flipped) => {
+                    Err(reason) if stored_here.is_some() => {
                         session_log::record(
                             "chess",
                             &format!("board not checked: {reason}; the grid set is used"),
@@ -2751,16 +3477,16 @@ impl Worker {
                     }
                 }
             }
-            let board = self.grids.borrow().get(&play.board).map(board_box_of);
+            let board = self.grids.borrow().get(&play.board).map(board_place_of);
             let before =
-                board.and_then(|board| osd_chess::board_watch::view(&picture, &board, play.is_flipped));
+                board.and_then(|board| osd_chess::board_watch::view(&picture, &board.shape, play.is_flipped));
             // Keys pressed before the call say nothing about it, as for a new batch; one
             // pressed while the call plays on is the person taking over, and ends it.
             if played.is_empty() {
                 self.shared.has_person_typed.store(false, Ordering::SeqCst);
             }
             let mut log = CallLog::default();
-            log.set_before(detector.last());
+            log.set_before(sight.seen());
             let mut is_played = false;
             let mut pending_choice = None;
             let mut made_queen_instead = None;
@@ -2769,7 +3495,7 @@ impl Worker {
             if self.is_stale(turn) || self.shared.is_asleep.load(Ordering::SeqCst) {
                 log.fail(batch::INTERRUPTED);
             } else {
-                self.run_line(&drag, turn, &mut log, capturer);
+                self.run_line(&drag, turn, &mut log, sight);
                 is_played = !log.has_failed();
                 // A promotion is only made once the piece is chosen in the site's picker, which
                 // shows the queen on the square the pawn went to.
@@ -2779,7 +3505,7 @@ impl Worker {
                     // only pick the new queen up.
                     let is_picker_open = match (board, &before) {
                         (Some(board), Some(before)) => self
-                            .board_view(&board, play.is_flipped, capturer)
+                            .board_view(&board, play.is_flipped, sight)
                             .is_ok_and(|now| is_promotion_picker(&play, before, &now)),
                         _ => true,
                     };
@@ -2789,7 +3515,7 @@ impl Worker {
                     } else if piece != osd_chess::Piece::Queen {
                         pending_choice = Some(piece);
                     } else if is_picker_open {
-                        self.run_line(&format!("click {}:{}", play.board, play.to), turn, &mut log, capturer);
+                        self.run_line(&format!("click {}:{}", play.board, play.to), turn, &mut log, sight);
                         if log.has_failed() {
                             pending_choice = Some(piece);
                         }
@@ -2802,12 +3528,12 @@ impl Worker {
                 match (is_waiting, board, &before) {
                     (false, _, _) => {}
                     (true, Some(board), Some(before)) => {
-                        watch_end = self.watch_for_reply(&play, &board, before, turn, &mut log, capturer);
+                        watch_end = self.watch_for_reply(&play, &board, before, turn, &mut log, sight);
                         if let WatchEnd::Seen(reply) = watch_end {
                             seen_reply = Some(reply);
                         }
                     }
-                    (true, _, _) => self.wait_for_reply(&play.board, turn, &mut log, capturer),
+                    (true, _, _) => self.wait_for_reply(&play.board, turn, &mut log, sight),
                 }
             }
             // Said after the fact, so the model never reads that a move was played when it was
@@ -2889,40 +3615,27 @@ impl Worker {
                 call_id,
                 turn,
                 log,
-                capturer,
-                detector,
+                sight,
                 Some(format!("{summary}{}\n\n{outcome}", answer.report)),
             );
         }
     }
 
-    /// A picture of the screen as raw pixels, without the pointer, for the chess code.
-    fn board_pixels(&self, capturer: &mut Option<ScreenCapturer>) -> Result<osd_capture::Pixels, String> {
+    /// A picture of one display as raw pixels, without the pointer, for the chess code.
+    fn board_pixels(&self, display: u32, sight: &mut Sight) -> Result<osd_capture::Pixels, String> {
         refuse_protected_app()?;
         if self.shared.is_asleep.load(Ordering::SeqCst) {
             return Err(batch::INTERRUPTED.to_owned());
         }
-        // A full picture sets the capturer up, with all its checks.
-        if capturer.is_none() && self.capture(capturer).is_none() {
-            return Err("no picture of the screen could be taken".to_owned());
-        }
-        let result = capturer.as_ref().map(ScreenCapturer::capture_pixels);
-        match result {
-            Some(Ok(pixels)) => Ok(pixels),
-            Some(Err(error)) => {
-                // Start afresh next time, in case the capturer itself went bad.
-                *capturer = None;
-                Err(format!("no picture of the screen could be taken ({error})"))
-            }
-            None => Err("no picture of the screen could be taken".to_owned()),
-        }
+        sight.pixels(display).ok_or_else(|| "no picture of the screen could be taken".to_owned())
     }
 
-    /// Finds the chess board in `picture` and names it `play.board`, seen from the side
-    /// played. Returns the note for the model, or why no board was found.
+    /// Finds the chess board in `picture`, one of `display`, and names it `play.board`, seen
+    /// from the side played. Returns the note for the model, or why no board was found.
     fn set_board_from(
         &self,
         picture: &osd_chess::board_finder::Picture<'_>,
+        display: u32,
         play: &osd_chess::Play,
     ) -> Result<String, String> {
         let started = Instant::now();
@@ -2939,8 +3652,8 @@ impl Worker {
             ),
         );
         let grid = osd_command::grid::Grid {
-            top_left: osd_command::Point::new(board.left, board.top),
-            bottom_right: osd_command::Point::new(board.left + board.size, board.top + board.size),
+            top_left: Point::on_display(display, board.left, board.top),
+            bottom_right: Point::on_display(display, board.left + board.size, board.top + board.size),
             columns: 8,
             rows: 8,
             is_flipped: play.is_flipped,
@@ -2953,12 +3666,12 @@ impl Worker {
     /// be taken.
     fn board_view(
         &self,
-        board: &osd_chess::board_finder::BoardBox,
+        board: &BoardPlace,
         is_flipped: bool,
-        capturer: &mut Option<ScreenCapturer>,
+        sight: &mut Sight,
     ) -> Result<osd_chess::board_watch::BoardView, String> {
-        let pixels = self.board_pixels(capturer)?;
-        osd_chess::board_watch::view(&picture_of(&pixels), board, is_flipped)
+        let pixels = self.board_pixels(board.display, sight)?;
+        osd_chess::board_watch::view(&picture_of(&pixels), &board.shape, is_flipped)
             .ok_or_else(|| "the board is not inside the picture".to_owned())
     }
 
@@ -2970,11 +3683,11 @@ impl Worker {
     fn watch_for_reply(
         &self,
         play: &osd_chess::Play,
-        board: &osd_chess::board_finder::BoardBox,
+        board: &BoardPlace,
         before: &osd_chess::board_watch::BoardView,
         turn: u64,
         log: &mut CallLog,
-        capturer: &mut Option<ScreenCapturer>,
+        sight: &mut Sight,
     ) -> WatchEnd {
         use osd_chess::board_watch::{Changes, Reply, changed_squares, find_reply};
         // Watching for a reply is a game going on: the session stays awake through it.
@@ -3005,7 +3718,7 @@ impl Worker {
             if started.elapsed().saturating_sub(held) >= CHESS_WATCH {
                 break;
             }
-            let view = match self.board_view(board, play.is_flipped, capturer) {
+            let view = match self.board_view(board, play.is_flipped, sight) {
                 Ok(view) => view,
                 Err(reason) => {
                     if first_look.is_none() {
@@ -3084,13 +3797,7 @@ impl Worker {
     /// failure: a slow opponent may still be thinking, and one that answers at once may have
     /// moved before the first look, so the model is told to read the move list. Being stopped
     /// or the person typing fails the move as it fails any batch.
-    fn wait_for_reply(
-        &self,
-        board: &str,
-        turn: u64,
-        log: &mut CallLog,
-        capturer: &mut Option<ScreenCapturer>,
-    ) {
+    fn wait_for_reply(&self, board: &str, turn: u64, log: &mut CallLog, sight: &mut Sight) {
         let line = format!("wait until changed {board} up to {}", CHESS_REPLY_WAIT.as_millis());
         session_log::record("command", &line);
         let command = match self.grids.borrow().resolve(&line).map(|resolved| parse_line(&resolved)) {
@@ -3098,7 +3805,7 @@ impl Worker {
             Ok(Err(error)) => return log.fail(&format!("`{line}`: {error}")),
             Err(error) => return log.fail(&format!("`{line}`: {error}")),
         };
-        let Err(reason) = self.execute(&command, turn, log, capturer) else {
+        let Err(reason) = self.execute(&command, turn, log, sight) else {
             return log.record_success();
         };
         if let Err(stopped) = self.check_waiting(turn) {
@@ -3111,77 +3818,116 @@ impl Worker {
         ));
     }
 
-    /// Takes a picture, unless an app that holds secrets is frontmost: its window must never
-    /// be sent to the model. The capturer is created on first use and again after a failure.
-    /// A picture of the screen once it has stopped changing after a batch, or `None` when the
+    /// Waits until the screen is at rest after what earlier lines of a call did to it.
+    fn let_settle(&self, turn: u64, log: &CallLog, sight: &mut Sight) {
+        if log.stirred_at().is_some() && self.settled_look(turn, log, sight).is_none() && !self.is_stale(turn)
+        {
+            std::thread::sleep(SETTLE);
+        }
+    }
+
+    /// The displays once those in use have stopped changing after a batch, or `None` when the
     /// turn was overtaken or no picture can be taken. Waiting for the screen, and not for a
     /// fixed time, gives a quick answer on a quiet screen and a finished picture after a
-    /// transition.
-    fn settled_picture(&self, turn: u64, capturer: &mut Option<ScreenCapturer>) -> Option<Frame> {
+    /// transition. A batch that did nothing to the screen is not waited for.
+    fn settled_look(&self, turn: u64, log: &CallLog, sight: &mut Sight) -> Option<Look> {
+        let Some(stirred_at) = log.stirred_at() else {
+            return if self.is_stale(turn) { None } else { self.look(sight) };
+        };
+        let rule = SettleRule::default().after(stirred_at.elapsed());
         let started = Instant::now();
-        let mut settler = Settler::new(SettleRule::default());
-        let mut latest: Option<Frame> = None;
+        let mut settlers: HashMap<u32, Settler> = HashMap::new();
+        let mut latest: Option<Look> = None;
         loop {
             if self.is_stale(turn) {
                 return None;
             }
-            let Some(frame) = self.capture(capturer) else {
+            let Some(look) = self.look(sight) else {
                 // One failed look must not cost the picture: an earlier one is better than none.
                 return latest;
             };
-            if settler.observe(started.elapsed(), &frame.thumbnail) {
-                return Some(frame);
+            // Asked at every look: what a batch opened may come up on another display.
+            let in_use = self.displays_in_use(log);
+            let mut is_settled = true;
+            for (number, frame) in look.iter() {
+                let settler = settlers.entry(number).or_insert_with(|| Settler::new(rule));
+                let is_still = settler.observe(started.elapsed(), &frame.thumbnail);
+                is_settled &= is_still || !in_use.contains(&number);
             }
-            latest = Some(frame);
+            if is_settled {
+                return Some(look);
+            }
+            latest = Some(look);
             std::thread::sleep(SETTLE_POLL);
         }
     }
 
-    fn capture(&self, capturer: &mut Option<ScreenCapturer>) -> Option<Frame> {
+    /// False while no picture may be taken: asleep, or with an app in front that holds secrets,
+    /// whose window must never be sent to the model.
+    fn may_look(&self) -> bool {
         if self.shared.is_asleep.load(Ordering::SeqCst) {
             tracing::info!("no picture taken while asleep");
-            return None;
+            return false;
         }
         if let Some(app) = protected_frontmost_app() {
             tracing::info!(app, "no picture taken while a protected app is frontmost");
+            return false;
+        }
+        true
+    }
+
+    /// Takes pictures of all displays, if any may be taken.
+    fn look(&self, sight: &mut Sight) -> Option<Look> {
+        if !self.may_look() {
             return None;
         }
-        self.exit_if_display_changed();
-        if capturer.is_none() {
-            match ScreenCapturer::new(self.picture_width, batch::is_hidden_from_pictures) {
-                Ok(created) => *capturer = Some(created),
-                Err(error) => tracing::error!(%error, "screen capture is unavailable"),
-            }
+        self.follow_displays(sight);
+        sight.look()
+    }
+
+    /// Takes a picture of one display, if one may be taken.
+    fn look_at(&self, number: u32, sight: &mut Sight) -> Option<Frame> {
+        if !self.may_look() {
+            return None;
         }
-        match capturer.as_ref()?.capture() {
-            Ok(frame) => Some(frame),
-            Err(error) => {
-                tracing::error!(%error, "could not take a picture");
-                // Start afresh next time, in case the capturer itself went bad.
-                *capturer = None;
-                None
-            }
-        }
+        self.follow_displays(sight);
+        sight.look_at(number)
+    }
+
+    /// Takes an enlarged picture of a part of one display, if one may be taken.
+    fn look_closer(&self, number: u32, region: osd_capture::Region, sight: &mut Sight) -> Option<Frame> {
+        if self.may_look() { sight.look_closer(number, region, true) } else { None }
+    }
+
+    fn follow_displays(&self, sight: &mut Sight) {
+        follow_displays(&self.shared, &self.executor, self.overlay, self.picture_width);
+        // The phone may have been the first to see a change.
+        sight.follow(&self.shared.displays());
     }
 
     /// Asks the person to approve `command` with a click on the confirm chip when it would
-    /// pay, buy, send, delete and the like. No answer, or a stop, is no. Never by voice: a
-    /// spoken "yes" could come from the page or from the model's own speech.
+    /// pay, buy, send, delete and the like, unless they turned that off. No answer, or a stop,
+    /// is no. Never by voice: a spoken "yes" could come from the page or from the model's own
+    /// speech.
     ///
     /// Returns where the pointer is after an approval, for the takeover check: the person
     /// moved it to answer. A click with no position has it put back first, so that it works
     /// on what was approved.
     fn confirm_if_risky(&self, command: &Command, turn: u64, log: &CallLog) -> Result<Option<Point>, String> {
+        if !self.shared.asks_first.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         let should_stop = || self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst);
+        let geometry = self.shared.displays().geometry();
         let (found, pointer_before) = {
             let mut executor = lock(&self.executor);
             // A step `act` would refuse anyway is refused before asking, and nothing is read
             // from a protected window to show on the chip.
-            runner::touched_places(&mut executor, command, self.geometry)
+            runner::touched_places(&mut executor, command, &geometry)
                 .and_then(|places| runner::refuse_protected_window(&places))
                 .map_err(|error| error.to_string())?;
             let Some(found) =
-                runner::risk_of(&mut executor, command, self.geometry).map_err(|error| error.to_string())?
+                runner::risk_of(&mut executor, command, &geometry).map_err(|error| error.to_string())?
             else {
                 return Ok(None);
             };
@@ -3217,8 +3963,10 @@ impl Worker {
         let (risk, label) = &found;
         let front_before = osd_inspect::macos::frontmost_app().map(|app| app.process_id);
         session_log::record("confirm", &format!("asked to {}", risk.describe()));
-        let is_allowed =
-            self.overlay.ask(&crate::risk::question(*risk, label.as_deref()), CONFIRM_WAIT, &should_stop);
+        let is_allowed = {
+            let _asking = ExecutingGuard::new(&self.shared.is_asking);
+            self.overlay.ask(&crate::risk::question(*risk, label.as_deref()), CONFIRM_WAIT, &should_stop)
+        };
         session_log::record("confirm", if is_allowed { "allowed" } else { "not allowed" });
         if should_stop() {
             return Err(batch::INTERRUPTED.to_owned());
@@ -3248,7 +3996,7 @@ impl Worker {
             }
             let pointer = executor.pointer_in_picture().map_err(|error| error.to_string())?;
             let again =
-                runner::risk_of(&mut executor, command, self.geometry).map_err(|error| error.to_string())?;
+                runner::risk_of(&mut executor, command, &geometry).map_err(|error| error.to_string())?;
             (again, pointer)
         };
         // A key combination has no label to compare: the app it goes to must be the same.
@@ -3274,7 +4022,7 @@ impl Worker {
         action: &osd_command::ElementAction,
         turn: u64,
         log: &mut CallLog,
-        capturer: &mut Option<ScreenCapturer>,
+        sight: &mut Sight,
     ) -> Result<(), String> {
         use osd_command::ElementAction;
         let (read_from, old) = {
@@ -3290,11 +4038,9 @@ impl Worker {
         if lock(&self.executor).is_holding() {
             return Err(format!("release what is held before acting on #{number}"));
         }
-        // Earlier lines of this call may have changed the screen: let it settle, as `aim` does.
-        if !log.is_untouched() {
-            std::thread::sleep(SETTLE);
-        }
-        let (fresh, now_from) = runner::reading(self.geometry).map_err(|error| error.to_string())?;
+        self.let_settle(turn, log, sight);
+        let geometry = self.shared.displays().geometry();
+        let (fresh, now_from) = runner::reading(&geometry).map_err(|error| error.to_string())?;
         // A sound during the reading pauses the assistant as it does between lines. A long
         // pause leaves time for the window to change under the place just read.
         let paused_for = self.wait_while_held(turn);
@@ -3333,11 +4079,11 @@ impl Worker {
             _ => {}
         }
         // The middle of the part on the picture, where `read` said it is.
-        let Some(middle) = runner::picture_middle(self.geometry, now.frame) else {
+        let Some(middle) = runner::picture_middle(&geometry, now.frame) else {
             return Err(format!("#{number} is no longer on the screen; use `read` again"));
         };
         let click = Command::Click { button: osd_command::MouseButton::Left, count: 1, at: Some(middle) };
-        self.execute(&click, turn, log, capturer)?;
+        self.execute(&click, turn, log, sight)?;
         let key = |name: &str| parse_line(&format!("press {name}")).map_err(|error| error.to_string());
         // Between steps, as between lines: a person speaking pauses the action. A long pause
         // leaves time for the focus checked after the click to move.
@@ -3347,7 +4093,7 @@ impl Worker {
                     "paused while acting on #{number}; check the picture before trying again"
                 ));
             }
-            self.execute(command, turn, log, capturer)
+            self.execute(command, turn, log, sight)
         };
         match action {
             ElementAction::Press => Ok(()),
@@ -3408,7 +4154,7 @@ impl Worker {
             if choice != MenuChoice::NoMenu || Instant::now() >= deadline {
                 break choice;
             }
-            std::thread::sleep(SETTLE_POLL);
+            std::thread::sleep(CONTROL_POLL);
         };
         match choice {
             MenuChoice::Pressed => self.check_picked(number, menu, option),
@@ -3434,7 +4180,7 @@ impl Worker {
         // Browsers report a new focus a moment after the click.
         let deadline = Instant::now() + FOCUS_WAIT;
         loop {
-            std::thread::sleep(SETTLE_POLL);
+            std::thread::sleep(CONTROL_POLL);
             let focused = osd_inspect::macos::focused_frame().map_err(|error| error.to_string())?;
             if osd_inspect::read::is_focus_on(&target.whole, focused.as_ref()) {
                 return Ok(());
@@ -3451,7 +4197,8 @@ impl Worker {
     /// for. The option is left out of the message, which may be logged.
     fn check_picked(&self, number: usize, menu: &osd_inspect::read::Ref, option: &str) -> Result<(), String> {
         std::thread::sleep(SETTLE);
-        let (fresh, _) = runner::reading(self.geometry).map_err(|error| error.to_string())?;
+        let (fresh, _) =
+            runner::reading(&self.shared.displays().geometry()).map_err(|error| error.to_string())?;
         // Found by place, not name: a menu named after its choice changes name with it.
         let Some(found) = osd_inspect::read::find_at(menu, &fresh.refs) else {
             return Err(format!(
@@ -3471,31 +4218,14 @@ impl Worker {
         }
     }
 
-    /// Ends the session if the main display is no longer the one the session was set up for.
-    /// Coordinates, the model's instructions and the picture size all depend on it, and
-    /// carrying on would put clicks in the wrong place.
-    fn exit_if_display_changed(&self) {
-        let bounds = CGDisplay::main().bounds();
-        let expected = self.geometry;
-        let is_same = (bounds.origin.x - expected.display_origin.x).abs() < 0.5
-            && (bounds.origin.y - expected.display_origin.y).abs() < 0.5
-            && (bounds.size.width - expected.width * expected.points_per_pixel).abs() < 1.0
-            && (bounds.size.height - expected.height * expected.points_per_pixel).abs() < 2.0;
-        if !is_same {
-            release(&self.executor);
-            session_log::record("error", "the main display changed");
-            tracing::error!("the main display changed; start a new session");
-            exit_on_failure("the main display changed, and positions on it would no longer be right");
-        }
-    }
-
-    fn run_line(&self, line: &str, turn: u64, log: &mut CallLog, capturer: &mut Option<ScreenCapturer>) {
+    fn run_line(&self, line: &str, turn: u64, log: &mut CallLog, sight: &mut Sight) {
         if log.has_failed() {
             return;
         }
         // Cells of a named grid become positions before anything else looks at the line.
-        let parsed = match self.grids.borrow().resolve(line) {
-            Ok(resolved) => parse_line(&resolved),
+        let display = log.display();
+        let parsed = match self.grids.borrow().resolve_on(line, display) {
+            Ok(resolved) => parse_line_on(&resolved, display),
             Err(error) => {
                 session_log::record("command", &batch::loggable(line));
                 session_log::record("failed", "unknown grid or cell");
@@ -3506,7 +4236,8 @@ impl Worker {
         // After a find only lines that act on nothing may follow: drawing around what was found
         // is what find is for, but an input line would act on a guess.
         let is_safe_after_find = matches!(&parsed,
-            Ok(command) if command.is_annotation() || matches!(command, Command::Zoom(_) | Command::Stop));
+            Ok(command) if command.is_annotation()
+                || matches!(command, Command::Zoom(_) | Command::OnDisplay(_) | Command::Stop));
         if log.has_found() && !is_safe_after_find {
             session_log::record("command", &batch::loggable(line));
             session_log::record("failed", batch::AFTER_FIND);
@@ -3549,13 +4280,16 @@ impl Worker {
         // The player is read before the model's own play/pause key, to know what it did.
         let is_model_toggle = tutor::presses_play_pause(&command) && !self.is_pressing_own_k.get();
         let was_playing = if is_model_toggle { self.player_before_model_k() } else { None };
-        if let Err(reason) = self.execute(&command, turn, log, capturer) {
+        if let Err(reason) = self.execute(&command, turn, log, sight) {
             release(&self.executor);
             // A reason can quote a description, which names what is on the screen.
             session_log::record("failed", &batch::without_quotes(&reason));
             log.fail(&format!("`{line}`: {reason}"));
         } else {
-            log.record_success();
+            // Saying where the lines to come act is not one of the things done.
+            if !matches!(command, Command::OnDisplay(_)) {
+                log.record_success();
+            }
             if is_model_toggle {
                 let press = tutor::KeyPress { turn, at: Instant::now(), was_playing };
                 self.last_k_press.set(tutor::after_k_press(self.last_k_press.get(), press));
@@ -3563,25 +4297,52 @@ impl Worker {
         }
     }
 
+    /// Carries out one command and notes whether the screen may be in motion after it.
     fn execute(
         &self,
         command: &Command,
         turn: u64,
         log: &mut CallLog,
-        capturer: &mut Option<ScreenCapturer>,
+        sight: &mut Sight,
+    ) -> Result<(), String> {
+        let result = self.carry_out(command, turn, log, sight);
+        // Opening a page or a file waits for the screen itself. One that fails half way may
+        // have moved something, whatever it is.
+        let has_waited = result.is_ok() && matches!(command, Command::OpenAddress(_) | Command::OpenPath(_));
+        if batch::can_stir(command) && !has_waited {
+            log.stir();
+        }
+        result
+    }
+
+    fn carry_out(
+        &self,
+        command: &Command,
+        turn: u64,
+        log: &mut CallLog,
+        sight: &mut Sight,
     ) -> Result<(), String> {
         if command.is_annotation() {
+            if let Command::Draw(shape) = command {
+                self.shared.displays().get(shape.display())?;
+            }
             self.overlay.apply(command.clone());
             return Ok(());
         }
         if matches!(command, Command::Stop) {
             return Err("stopped as requested".to_owned());
         }
+        if let Command::OnDisplay(number) = command {
+            self.shared.displays().get(*number)?;
+            log.go_on_display(*number);
+            return Ok(());
+        }
         if let Command::Zoom(point) = command {
+            self.shared.displays().get(point.display())?;
             log.request_zoom(*point);
             return Ok(());
         }
-        if let Command::OpenAddress(address) = command {
+        if let Command::OpenAddress(target) | Command::OpenPath(target) = command {
             if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
                 return Err(batch::INTERRUPTED.to_owned());
             }
@@ -3592,27 +4353,32 @@ impl Worker {
             // turn does not.
             let _executing = ExecutingGuard::new(&self.shared.is_executing);
             self.shared.cancel.store(false, Ordering::SeqCst);
-            let app = runner::open_address(address, || self.check_waiting(turn))?;
+            let (thing, app) = if matches!(command, Command::OpenAddress(_)) {
+                ("web page", runner::open_address(target, || self.check_waiting(turn))?)
+            } else {
+                ("file", runner::open_path(target, || self.check_waiting(turn))?)
+            };
+            log.stir();
+            self.remember_opened(target);
+            log.set_pointed_at(None);
             // `wait` starts by clearing the stop flag, so a stop that came in just now is
             // looked at first.
-            self.check_waiting(turn)
-                .map_err(|reason| format!("{reason}; the web page was already opened"))?;
+            self.check_waiting(turn).map_err(|reason| format!("{reason}; the {thing} was already opened"))?;
             // The page then loads: the line ends once the screen rests, or after 5 s. The page
             // is open whatever the wait finds, so an interruption says so, and anything else
             // is told as a note, so the model does not open it a second time.
-            let settled =
-                self.wait(&osd_command::WaitCondition::Still, OPEN_ADDRESS_WAIT, turn, log, capturer);
+            let settled = self.wait(&osd_command::WaitCondition::Still, OPEN_ADDRESS_WAIT, turn, log, sight);
             if let Err(reason) = &settled
                 && batch::is_interruption(reason)
             {
-                return Err(format!("{reason}; the web page was already opened"));
+                return Err(format!("{reason}; the {thing} was already opened"));
             }
             let rest = match settled {
                 Ok(()) => String::new(),
-                Err(reason) => format!(" The page may not have finished: {reason}."),
+                Err(reason) => format!(" It may not have finished: {reason}."),
             };
             log.add_note(&format!(
-                "Opened the web page in the browser; the frontmost app is now {app}.{rest} Check a picture, or `inspect` it, before acting on it."
+                "Opened the {thing}; the frontmost app is now {app}.{rest} Check a picture, or `inspect` it, before acting on it."
             ));
             return Ok(());
         }
@@ -3625,12 +4391,14 @@ impl Worker {
                 return Err(batch::PERSON_TYPED.to_owned());
             }
             let app = runner::open_app(name)?;
+            self.remember_opened(&app);
+            log.set_pointed_at(None);
             log.add_note(&format!("Opened: the frontmost app is now {app}."));
             return Ok(());
         }
         refuse_protected_app()?;
         if let Command::Wait { condition, up_to_milliseconds } = command {
-            return self.wait(condition, Duration::from_millis(*up_to_milliseconds), turn, log, capturer);
+            return self.wait(condition, Duration::from_millis(*up_to_milliseconds), turn, log, sight);
         }
         if let Command::Window(action) = command {
             if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
@@ -3639,23 +4407,27 @@ impl Worker {
             if self.shared.has_person_typed.load(Ordering::SeqCst) {
                 return Err(batch::PERSON_TYPED.to_owned());
             }
-            log.add_note(&runner::arrange_window(*action)?);
+            log.add_note(&runner::arrange_window(*action, &self.shared.displays())?);
+            log.set_pointed_at(None);
             return Ok(());
         }
         if let Command::Grid { name, grid } = command {
+            self.shared.displays().get(grid.top_left.display())?;
             self.grids.borrow_mut().set(name, *grid).map_err(|error| error.to_string())?;
             log.add_note(&grid_note(name, grid));
             return Ok(());
         }
         if matches!(command, Command::Inspect) {
-            let text = runner::inspect_text(self.geometry).map_err(|error| error.to_string())?;
+            let text = runner::inspect_text(&self.shared.displays().geometry())
+                .map_err(|error| error.to_string())?;
             log.add_note(&text);
             return Ok(());
         }
         if matches!(command, Command::Read) {
             // A failed read leaves no numbers behind that the model might take as current.
             self.refs.borrow_mut().1.clear();
-            let (reading, read_from) = runner::reading(self.geometry).map_err(|error| error.to_string())?;
+            let (reading, read_from) =
+                runner::reading(&self.shared.displays().geometry()).map_err(|error| error.to_string())?;
             // First, so that no words of the page can stand before it.
             let note = format!("\n{READING_NOTICE}\n{}", reading.text);
             let kept = log.add_note(&note);
@@ -3672,7 +4444,7 @@ impl Worker {
             return Ok(());
         }
         if let Command::Element { number, action } = command {
-            return self.act_on_element(*number, action, turn, log, capturer);
+            return self.act_on_element(*number, action, turn, log, sight);
         }
         if let Command::Find(text) = command {
             if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
@@ -3685,7 +4457,7 @@ impl Worker {
                 return Err("find must be the only line of a call".to_owned());
             }
             let targets = osd_engine::locate::targets(text);
-            let positions = self.locate(&targets, turn, capturer)?;
+            let positions = self.locate(&targets, log.display(), turn, sight)?;
             log.add_note(&osd_engine::locate::describe(&targets, &positions));
             log.mark_found();
             return Ok(());
@@ -3693,7 +4465,7 @@ impl Worker {
         let aimed;
         let command = match command {
             Command::Aimed { action, targets } => {
-                aimed = self.aim(*action, targets, turn, log, capturer)?;
+                aimed = self.aim(*action, targets, turn, log, sight)?;
                 &aimed
             }
             other => other,
@@ -3713,24 +4485,28 @@ impl Worker {
         up_to: Duration,
         turn: u64,
         log: &mut CallLog,
-        capturer: &mut Option<ScreenCapturer>,
+        sight: &mut Sight,
     ) -> Result<(), String> {
         let _executing = ExecutingGuard::new(&self.shared.is_executing);
         self.shared.cancel.store(false, Ordering::SeqCst);
         // A change is a change from the picture the model had, so one that the lines
         // before this one already caused counts. A region is compared from when this starts.
-        let mut watch = waiting::Watch::new(condition, up_to, log.before());
-        let region = match condition {
-            osd_command::WaitCondition::Changed { region: Some((top_left, bottom_right)) } => {
-                Some(osd_capture::Region {
-                    left: top_left.x.min(self.geometry.width),
-                    top: top_left.y.min(self.geometry.height),
-                    right: bottom_right.x.min(self.geometry.width),
-                    bottom: bottom_right.y.min(self.geometry.height),
-                })
-            }
+        let corners = match condition {
+            osd_command::WaitCondition::Changed { region } => *region,
             _ => None,
         };
+        let number = corners.map_or_else(|| self.display_in_use(log), |(top_left, _)| top_left.display());
+        let mut watch = waiting::Watch::new(condition, up_to, log.before(number));
+        let (width, height) = self.shared.displays().get(number)?.picture_size();
+        let region = corners.map(|(top_left, bottom_right)| {
+            let (top_left, bottom_right) = (top_left.in_picture(), bottom_right.in_picture());
+            osd_capture::Region {
+                left: top_left.x.min(width),
+                top: top_left.y.min(height),
+                right: bottom_right.x.min(width),
+                bottom: bottom_right.y.min(height),
+            }
+        });
         if region.is_some_and(|region| region.right <= region.left || region.bottom <= region.top) {
             return Err("the region is outside the picture".to_owned());
         }
@@ -3746,7 +4522,7 @@ impl Worker {
             let elapsed = started.elapsed().saturating_sub(held);
             let outcome = match watch.need() {
                 waiting::Need::Picture => {
-                    latest = self.wait_picture(region, capturer);
+                    latest = self.wait_picture(number, region, sight);
                     watch.observe_picture(elapsed, &latest)
                 }
                 waiting::Need::Text => {
@@ -3774,7 +4550,10 @@ impl Worker {
                 waiting::Outcome::Met(note) => {
                     // A later wait in the same call starts from the screen as it is now.
                     if region.is_none() && !latest.is_empty() {
-                        log.set_before(&latest);
+                        log.set_before_of(number, latest);
+                    }
+                    if matches!(condition, osd_command::WaitCondition::Still) {
+                        log.rest();
                     }
                     log.add_note(&note);
                     return Ok(());
@@ -3804,32 +4583,16 @@ impl Worker {
         Ok(())
     }
 
-    /// The thumbnail of a picture of the screen, or of `region` of it; empty when none could
+    /// The thumbnail of a picture of one display, or of `region` of it; empty when none could
     /// be taken (a protected app in front, or capture failing), which tells the wait nothing.
-    fn wait_picture(
-        &self,
-        region: Option<osd_capture::Region>,
-        capturer: &mut Option<ScreenCapturer>,
-    ) -> Vec<u8> {
-        let Some(region) = region else {
-            return self.capture(capturer).map(|frame| frame.thumbnail).unwrap_or_default();
+    fn wait_picture(&self, number: u32, region: Option<osd_capture::Region>, sight: &mut Sight) -> Vec<u8> {
+        let frame = match region {
+            None => self.look_at(number, sight),
+            // Without the pointer, which is not what the region shows.
+            Some(region) if self.may_look() => sight.look_closer(number, region, false),
+            Some(_) => None,
         };
-        if protected_frontmost_app().is_some() || self.shared.is_asleep.load(Ordering::SeqCst) {
-            return Vec::new();
-        }
-        if capturer.is_none() {
-            // The full capture sets the capturer up, with all its checks.
-            return self.capture(capturer).map(|_| Vec::new()).unwrap_or_default();
-        }
-        match capturer.as_ref().map(|capturer| capturer.capture_region(region, false)) {
-            Some(Ok(frame)) => frame.thumbnail,
-            Some(Err(error)) => {
-                tracing::error!(%error, "could not take a picture of the region");
-                *capturer = None;
-                Vec::new()
-            }
-            None => Vec::new(),
-        }
+        frame.map(|frame| frame.thumbnail).unwrap_or_default()
     }
 
     /// Presses a row of keys one press at a time, with everything that happens between two
@@ -3883,11 +4646,15 @@ impl Worker {
         if batch::has_pointer_drifted(log.expected_pointer(), before) {
             return Err(batch::MOUSE_MOVED.to_owned());
         }
+        let displays = self.shared.displays();
+        let places = runner::touched_places(&mut executor, command, &displays.geometry())
+            .map_err(|error| error.to_string())?;
+        if !places.iter().all(|place| displays.is_in_place_at(*place)) {
+            return Err(batch::DISPLAYS_CHANGED.to_owned());
+        }
         // The frontmost app was checked already; this covers a protected window that is
         // visible behind or beside it.
-        runner::touched_places(&mut executor, command, self.geometry)
-            .and_then(|places| runner::refuse_protected_window(&places))
-            .map_err(|error| error.to_string())?;
+        runner::refuse_protected_window(&places).map_err(|error| error.to_string())?;
         if let Some(target) = cursor_target(command) {
             self.overlay.set_cursor(target);
         }
@@ -3912,6 +4679,9 @@ impl Worker {
         }
         if matches!(command, Command::Click { .. }) {
             log.record_click(after);
+        }
+        if !matches!(command, Command::Sleep { .. } | Command::Release) {
+            log.set_pointed_at(uses_pointer(command).then(|| after.display()));
         }
         log.set_expected_pointer(after);
         Ok(())
@@ -3943,11 +4713,24 @@ impl Drop for ExecutingGuard<'_> {
     }
 }
 
+/// True for a command that works through the pointer and not through the keyboard.
+fn uses_pointer(command: &Command) -> bool {
+    use osd_command::HoldTarget;
+    matches!(
+        command,
+        Command::Click { .. }
+            | Command::Drag { .. }
+            | Command::Move { .. }
+            | Command::Scroll { .. }
+            | Command::Hold(HoldTarget::Button(_))
+    )
+}
+
 /// Where a command will leave the pointer, when that is known in advance.
 fn cursor_target(command: &Command) -> Option<Point> {
     match command {
         Command::Move { target: MoveTarget::Absolute(point), .. } => Some(*point),
-        Command::Click { at: Some(point), .. } => Some(*point),
+        Command::Click { at: Some(point), .. } | Command::Scroll { at: Some(point), .. } => Some(*point),
         Command::Drag { path, .. } => path.last().copied(),
         _ => None,
     }
@@ -4009,8 +4792,24 @@ mod tests {
             is_menu_open: AtomicBool::new(false),
             menu_seen: AtomicU64::new(0),
             reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
+            chosen_reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
             tutor_mode: SharedTutorMode::default(),
+            asks_first: AtomicBool::new(false),
+            displays: Mutex::new(crate::displays::tests::only_the_mac()),
+            is_asking: AtomicBool::new(false),
+            is_on_phone: AtomicBool::new(false),
+            hub: Arc::default(),
+            preparation: Mutex::default(),
         }
+    }
+
+    #[test]
+    fn the_phone_is_told_what_the_cursor_shows() {
+        assert_eq!(state_for_phone(Mood::Thinking, false, false), State::Starting);
+        assert_eq!(state_for_phone(Mood::Looking, true, false), State::Acting);
+        assert_eq!(state_for_phone(Mood::Idle, true, false), State::Idle);
+        assert_eq!(state_for_phone(Mood::Idle, true, true), State::Asleep);
+        assert_eq!(state_for_phone(Mood::Speaking, true, true), State::Speaking);
     }
 
     #[test]

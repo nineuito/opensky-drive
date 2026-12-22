@@ -41,7 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             EngineEvent::Ready => {
                 eprintln!("ready");
                 if let Some(jpeg) = picture.clone() {
-                    inputs.send(EngineInput::Picture(jpeg))?;
+                    inputs.send(EngineInput::Picture(jpeg.into()))?;
                 }
                 inputs.send(EngineInput::Text(request.clone()))?;
             }

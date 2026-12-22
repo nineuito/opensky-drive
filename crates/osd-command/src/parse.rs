@@ -1,8 +1,8 @@
 //! Text → [`Command`] parsing.
 
 use crate::{
-    AimedAction, Color, Command, ElementAction, HoldTarget, KeyChord, MouseButton, MoveTarget, Point, Shape,
-    ShapeKind, Style, WaitCondition, WindowAction, grid, web_address,
+    AimedAction, Color, Command, ElementAction, HoldTarget, KeyChord, MAIN_DISPLAY, MAX_DISPLAYS,
+    MouseButton, MoveTarget, Point, Shape, ShapeKind, Style, WaitCondition, WindowAction, grid, web_address,
 };
 
 /// Longest wait a single `wait` may ask for.
@@ -47,26 +47,42 @@ pub enum ParseError {
     },
 }
 
-/// Parses several commands, one per line. Blank lines are skipped.
+/// Parses several commands, one per line. Blank lines are skipped, and positions are on the
+/// display the last `on display N` before them names.
 ///
 /// # Errors
 /// Returns [`ParseError::Batch`] for the first invalid line. The batch is all-or-nothing so a
 /// half-understood reply is never partly executed.
 pub fn parse_batch(text: &str) -> Result<Vec<Command>, ParseError> {
+    let mut display = MAIN_DISPLAY;
     text.lines()
         .enumerate()
         .filter(|(_, line)| !line.trim().is_empty())
         .map(|(index, line)| {
-            parse_line(line).map_err(|source| ParseError::Batch { line: index + 1, source: Box::new(source) })
+            let command = parse_line_on(line, display)
+                .map_err(|source| ParseError::Batch { line: index + 1, source: Box::new(source) })?;
+            if let Command::OnDisplay(number) = command {
+                display = number;
+            }
+            Ok(command)
         })
         .collect()
 }
 
-/// Parses one command line.
+/// Parses one command line with its positions on the main display.
 ///
 /// # Errors
 /// Returns a [`ParseError`] describing what was wrong and the accepted usage.
 pub fn parse_line(line: &str) -> Result<Command, ParseError> {
+    parse_line_on(line, MAIN_DISPLAY)
+}
+
+/// Parses one command line. Positions that do not say which display they are on are on the one
+/// with the number `display`.
+///
+/// # Errors
+/// Returns a [`ParseError`] describing what was wrong and the accepted usage.
+pub fn parse_line_on(line: &str, display: u32) -> Result<Command, ParseError> {
     let line = line.trim_start();
     let (verb, raw_rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     if verb.is_empty() {
@@ -79,10 +95,10 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
     }
     let rest = raw_rest.trim();
     match verb.to_ascii_lowercase().as_str() {
-        "move" => parse_move(rest),
-        "click" => parse_click(rest),
-        "drag" => parse_drag(rest),
-        "scroll" => parse_scroll(rest),
+        "move" => parse_move(rest, display),
+        "click" => parse_click(rest, display),
+        "drag" => parse_drag(rest, display),
+        "scroll" => parse_scroll(rest, display),
         // `press #` alone, or `# x3`, is the hash key.
         "press"
             if rest
@@ -98,24 +114,25 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
         "release" => no_arguments(rest, Command::Release, "release", "release"),
         "hotkey" => parse_hotkey(rest),
         "sleep" => parse_sleep(rest),
-        "wait" => parse_wait(rest),
+        "wait" => parse_wait(rest, display),
         "open" => parse_open(rest),
         "window" => parse_window(rest),
+        "on" => parse_on(rest),
         "find" => parse_find(rest),
-        "zoom" => parse_point(rest)
+        "zoom" => parse_point(rest, display)
             .map(Command::Zoom)
             .ok_or_else(|| usage("zoom", "zoom X,Y, for example zoom 640,400")),
         "inspect" => no_arguments(rest, Command::Inspect, "inspect", "inspect"),
         "read" => no_arguments(rest, Command::Read, "read", "read"),
-        "grid" => parse_grid(rest),
+        "grid" => parse_grid(rest, display),
         "stop" => no_arguments(rest, Command::Stop, "stop", "stop"),
         "clear" => parse_clear(rest),
-        "rect" => parse_rect(rest),
-        "circle" => parse_circle(rest),
-        "line" => parse_line_shape(rest),
-        "polyline" => parse_polyline(rest),
-        "arc" => parse_arc(rest),
-        "label" => parse_label(rest),
+        "rect" => parse_rect(rest, display),
+        "circle" => parse_circle(rest, display),
+        "line" => parse_line_shape(rest, display),
+        "polyline" => parse_polyline(rest, display),
+        "arc" => parse_arc(rest, display),
+        "label" => parse_label(rest, display),
         _ => Err(ParseError::UnknownCommand(verb.to_owned())),
     }
 }
@@ -149,12 +166,37 @@ fn parse_numbers(token: &str) -> Option<Vec<f64>> {
         .collect()
 }
 
-/// Parses `X,Y` as a point inside the picture (both coordinates non-negative).
-fn parse_point(token: &str) -> Option<Point> {
-    match parse_numbers(token)?.as_slice() {
-        [x, y] if *x >= 0.0 && *y >= 0.0 => Some(Point::new(*x, *y)),
+/// Reads the number of a display.
+fn display_number(text: &str) -> Option<u32> {
+    text.parse().ok().filter(|number| (1..=MAX_DISPLAYS).contains(number))
+}
+
+/// Splits the number of a display off positions written like `2:640,360`; without one they are
+/// on `display`.
+fn split_display(token: &str, display: u32) -> (u32, &str) {
+    token
+        .split_once(':')
+        .and_then(|(number, rest)| Some((display_number(number)?, rest)))
+        .unwrap_or((display, token))
+}
+
+/// Parses `X,Y` as a point in the picture of `display` (both coordinates non-negative).
+fn parse_point(token: &str, display: u32) -> Option<Point> {
+    let (display, position) = split_display(token, display);
+    match parse_numbers(position)?.as_slice() {
+        [x, y] if *x >= 0.0 && *y >= 0.0 => Some(Point::on_display(display, *x, *y)),
         _ => None,
     }
+}
+
+/// True for text that is a position, on whichever display.
+fn is_position(token: &str) -> bool {
+    parse_point(token, MAIN_DISPLAY).is_some()
+}
+
+/// True when all `points` are on the same display.
+fn is_on_one_display(points: &[Point]) -> bool {
+    points.windows(2).all(|pair| pair[0].display() == pair[1].display())
 }
 
 fn parse_button(token: &str) -> Option<MouseButton> {
@@ -166,7 +208,7 @@ fn parse_button(token: &str) -> Option<MouseButton> {
     }
 }
 
-fn parse_move(rest: &str) -> Result<Command, ParseError> {
+fn parse_move(rest: &str, display: u32) -> Result<Command, ParseError> {
     const USAGE: &str = "move X,Y [SPEED], or a signed offset such as move +40,-10 or move 0,-50, or move on DESCRIPTION; SPEED is at least 1 screen point per second";
     let error = || usage("move", USAGE);
     if let Some((options, description)) = split_description(rest) {
@@ -185,7 +227,7 @@ fn parse_move(rest: &str) -> Result<Command, ParseError> {
             _ => return Err(error()),
         }
     } else {
-        MoveTarget::Absolute(parse_point(target_token).ok_or_else(error)?)
+        MoveTarget::Absolute(parse_point(target_token, display).ok_or_else(error)?)
     };
     let speed = match tokens.next() {
         None => None,
@@ -203,7 +245,7 @@ fn parse_move(rest: &str) -> Result<Command, ParseError> {
     Ok(Command::Move { target, speed })
 }
 
-fn parse_click(rest: &str) -> Result<Command, ParseError> {
+fn parse_click(rest: &str, display: u32) -> Result<Command, ParseError> {
     const USAGE: &str = "click [left|right|middle] [double|triple] [X,Y], or click [left|right|middle] [double|triple] on DESCRIPTION";
     let error = || usage("click", USAGE);
     let (rest, description) = match split_description(rest) {
@@ -224,7 +266,7 @@ fn parse_click(rest: &str) -> Result<Command, ParseError> {
             if count.replace(clicks).is_some() {
                 return Err(error());
             }
-        } else if at.replace(parse_point(token).ok_or_else(error)?).is_some() {
+        } else if at.replace(parse_point(token, display).ok_or_else(error)?).is_some() {
             return Err(error());
         }
     }
@@ -237,7 +279,7 @@ fn parse_click(rest: &str) -> Result<Command, ParseError> {
     }
 }
 
-fn parse_drag(rest: &str) -> Result<Command, ParseError> {
+fn parse_drag(rest: &str, display: u32) -> Result<Command, ParseError> {
     const USAGE: &str =
         "drag [left|right|middle] X1,Y1 X2,Y2 [X3,Y3 ...], or drag [left|right|middle] on FIRST; SECOND";
     let error = || usage("drag", USAGE);
@@ -256,24 +298,32 @@ fn parse_drag(rest: &str) -> Result<Command, ParseError> {
         }
         None => MouseButton::Left,
     };
-    let path = tokens.map(parse_point).collect::<Option<Vec<_>>>().ok_or_else(error)?;
+    let path =
+        tokens.map(|token| parse_point(token, display)).collect::<Option<Vec<_>>>().ok_or_else(error)?;
     if path.len() < 2 {
         return Err(error());
     }
     Ok(Command::Drag { button, path })
 }
 
-fn parse_scroll(rest: &str) -> Result<Command, ParseError> {
-    const USAGE: &str = "scroll DY or scroll DY,DX with whole pixels; positive DY scrolls down";
+fn parse_scroll(rest: &str, display: u32) -> Result<Command, ParseError> {
+    const USAGE: &str =
+        "scroll DY [at X,Y] or scroll DY,DX [at X,Y] with whole pixels; positive DY scrolls down";
     let error = || usage("scroll", USAGE);
-    let amounts = rest
+    let (amounts, at) = match rest.to_ascii_lowercase().split_once(" at ") {
+        Some((amounts, point)) => {
+            (amounts.to_owned(), Some(parse_point(point.trim(), display).ok_or_else(error)?))
+        }
+        None => (rest.to_owned(), None),
+    };
+    let amounts = amounts
         .split(',')
         .map(|part| part.trim().parse::<i32>().ok())
         .collect::<Option<Vec<_>>>()
         .ok_or_else(error)?;
     match amounts.as_slice() {
-        [dy] => Ok(Command::Scroll { dy: *dy, dx: 0 }),
-        [dy, dx] => Ok(Command::Scroll { dy: *dy, dx: *dx }),
+        [dy] => Ok(Command::Scroll { dy: *dy, dx: 0, at }),
+        [dy, dx] => Ok(Command::Scroll { dy: *dy, dx: *dx, at }),
         _ => Err(error()),
     }
 }
@@ -437,7 +487,7 @@ fn aimed(action: AimedAction, description: &str) -> Option<Command> {
         description.split(';').map(str::trim).filter(|part| !part.is_empty()).map(str::to_owned).collect();
     // `click on 640,400` is a position, not a description: looking it up would send a
     // picture away to find the text "640,400".
-    if targets.iter().any(|target| parse_point(target).is_some()) {
+    if targets.iter().any(|target| is_position(target)) {
         return None;
     }
     let is_count_right = match action {
@@ -449,11 +499,15 @@ fn aimed(action: AimedAction, description: &str) -> Option<Command> {
 
 /// Most characters accepted in an app name.
 const MAX_APP_NAME_CHARS: usize = 80;
+/// Most characters accepted in the path of a file: as many as macOS takes.
+const MAX_PATH_CHARS: usize = 1024;
+const OPEN_USAGE: &str = "open APP NAME, for example open Safari, open https://ADDRESS for a web page, or open /PATH for a document or a folder";
 /// The longest description `find` and the pointer commands accept.
 const MAX_FIND_CHARS: usize = 400;
 
-/// Parses `open APP NAME`. Only a plain name is accepted: nothing that could be read as an
-/// option or a path, so the command can only ever name an installed app.
+/// Parses `open APP NAME`, `open https://ADDRESS` and `open /PATH`. As an app only a plain name
+/// is accepted: nothing that could be read as an option or a path, so it can only ever name an
+/// installed app.
 fn parse_open(rest: &str) -> Result<Command, ParseError> {
     let lowered = rest.get(..8).unwrap_or(rest).to_ascii_lowercase();
     if lowered.starts_with("http://") || lowered.starts_with("https://") {
@@ -464,20 +518,21 @@ fn parse_open(rest: &str) -> Result<Command, ParseError> {
             )
         });
     }
+    if rest.starts_with('/') || rest.starts_with("~/") {
+        let is_path = rest.chars().count() <= MAX_PATH_CHARS && !rest.chars().any(char::is_control);
+        return if is_path { Ok(Command::OpenPath(rest.to_owned())) } else { Err(usage("open", OPEN_USAGE)) };
+    }
     let is_name = !rest.is_empty()
         && rest.chars().count() <= MAX_APP_NAME_CHARS
         && !rest.starts_with(['-', '.', '~'])
         && rest.chars().all(|character| !character.is_control() && !matches!(character, '/' | ':' | '\\'));
     if !is_name {
-        return Err(usage(
-            "open",
-            "open APP NAME, for example open Safari, or open https://ADDRESS for a web page",
-        ));
+        return Err(usage("open", OPEN_USAGE));
     }
     Ok(Command::Open(rest.to_owned()))
 }
 
-/// Parses `window left|right|maximize|minimize|close`.
+/// Parses `window left|right|maximize|minimize|close|display N`.
 fn parse_window(rest: &str) -> Result<Command, ParseError> {
     let action = match rest.to_ascii_lowercase().as_str() {
         "left" => WindowAction::Left,
@@ -485,14 +540,28 @@ fn parse_window(rest: &str) -> Result<Command, ParseError> {
         "maximize" | "maximise" => WindowAction::Maximize,
         "minimize" | "minimise" => WindowAction::Minimize,
         "close" => WindowAction::Close,
-        _ => {
-            return Err(usage(
+        other => WindowAction::ToDisplay(named_display(other).ok_or_else(|| {
+            usage(
                 "window",
-                "window left, window right, window maximize, window minimize or window close; it acts on the frontmost window",
-            ));
-        }
+                "window left, window right, window maximize, window minimize, window close or window display N; it acts on the frontmost window",
+            )
+        })?),
     };
     Ok(Command::Window(action))
+}
+
+/// Parses `on display N`.
+fn parse_on(rest: &str) -> Result<Command, ParseError> {
+    named_display(&rest.to_ascii_lowercase()).map(Command::OnDisplay).ok_or_else(|| {
+        usage("on", "on display N, on a line of its own: positions in the lines after it are on that display")
+    })
+}
+
+/// The number in `display N`.
+fn named_display(text: &str) -> Option<u32> {
+    let mut words = text.split_whitespace();
+    let number = words.next().filter(|word| *word == "display").and_then(|_| words.next())?;
+    display_number(number).filter(|_| words.next().is_none())
 }
 
 /// Parses `find DESCRIPTION; DESCRIPTION`. The text is only ever sent as a description of
@@ -501,7 +570,7 @@ fn parse_find(rest: &str) -> Result<Command, ParseError> {
     let parts: Vec<&str> = rest.split(';').map(str::trim).filter(|part| !part.is_empty()).collect();
     if !is_description(rest)
         || !(1..=MAX_TARGETS).contains(&parts.len())
-        || parts.iter().any(|part| parse_point(part).is_some())
+        || parts.iter().any(|part| is_position(part))
     {
         return Err(usage("find", "find DESCRIPTION, for example find the e4 square; the Send button"));
     }
@@ -519,7 +588,7 @@ fn parse_sleep(rest: &str) -> Result<Command, ParseError> {
     }
 }
 
-fn parse_grid(rest: &str) -> Result<Command, ParseError> {
+fn parse_grid(rest: &str, display: u32) -> Result<Command, ParseError> {
     const USAGE: &str = "grid NAME X1,Y1 X2,Y2 COLSxROWS [flipped], for example grid board 100,50 900,850 8x8; the corners are the grid's outer corners, a1 is the bottom-left cell (top-right when flipped), and its cells are then used as NAME:e4";
     let error = || usage("grid", USAGE);
     let tokens: Vec<&str> = rest.split_whitespace().collect();
@@ -533,10 +602,14 @@ fn parse_grid(rest: &str) -> Result<Command, ParseError> {
     if !grid::is_grid_name(name) {
         return Err(error());
     }
-    let (Some(top_left), Some(bottom_right)) = (parse_point(first), parse_point(second)) else {
+    let (Some(top_left), Some(bottom_right)) = (parse_point(first, display), parse_point(second, display))
+    else {
         return Err(error());
     };
-    if bottom_right.x <= top_left.x || bottom_right.y <= top_left.y {
+    if !is_on_one_display(&[top_left, bottom_right])
+        || bottom_right.x <= top_left.x
+        || bottom_right.y <= top_left.y
+    {
         return Err(error());
     }
     let (columns, rows) = size
@@ -555,7 +628,7 @@ fn parse_grid(rest: &str) -> Result<Command, ParseError> {
     })
 }
 
-fn parse_wait(rest: &str) -> Result<Command, ParseError> {
+fn parse_wait(rest: &str, display: u32) -> Result<Command, ParseError> {
     const USAGE: &str = "wait until changed [X1,Y1,X2,Y2] [up to MS], wait until still [up to MS], or wait for \"TEXT\" [up to MS]; MS is at most 30000 and 5000 when left out";
     let error = || usage("wait", USAGE);
     // The text is cut out first, so its own words are never read as options.
@@ -593,16 +666,22 @@ fn parse_wait(rest: &str) -> Result<Command, ParseError> {
             WaitCondition::Text(text.to_owned())
         }
         (["until", "changed"], None) => WaitCondition::Changed { region: None },
-        (["until", "changed", corners], None) => match parse_numbers(corners).as_deref() {
-            Some([left, top, right, bottom])
-                if *left >= 0.0 && *top >= 0.0 && right > left && bottom > top =>
-            {
-                WaitCondition::Changed {
-                    region: Some((Point::new(*left, *top), Point::new(*right, *bottom))),
+        (["until", "changed", corners], None) => {
+            let (display, corners) = split_display(corners, display);
+            match parse_numbers(corners).as_deref() {
+                Some([left, top, right, bottom])
+                    if *left >= 0.0 && *top >= 0.0 && right > left && bottom > top =>
+                {
+                    WaitCondition::Changed {
+                        region: Some((
+                            Point::on_display(display, *left, *top),
+                            Point::on_display(display, *right, *bottom),
+                        )),
+                    }
                 }
+                _ => return Err(error()),
             }
-            _ => return Err(error()),
-        },
+        }
         (["until", "still"], None) => WaitCondition::Still,
         _ => return Err(error()),
     };
@@ -647,79 +726,96 @@ fn parse_positive(token: &str) -> Option<f64> {
     token.parse::<f64>().ok().filter(|value| *value > 0.0 && *value <= MAX_SIZE)
 }
 
-/// Splits `rest` into a leading geometry token and the style options after it.
-fn geometry_and_options(rest: &str) -> Option<(Vec<f64>, Options)> {
+/// Splits `rest` into a leading geometry token, with the number of the display it is on, and
+/// the style options after it.
+fn geometry_and_options(rest: &str, display: u32) -> Option<(u32, Vec<f64>, Options)> {
     let mut tokens = rest.split_whitespace();
-    let numbers = parse_numbers(tokens.next()?)?;
+    let (display, numbers) = split_display(tokens.next()?, display);
+    let numbers = parse_numbers(numbers)?;
     if numbers.iter().any(|value| *value < 0.0) {
         return None;
     }
-    Some((numbers, parse_options(tokens)?))
+    Some((display, numbers, parse_options(tokens)?))
 }
 
 fn shape(kind: ShapeKind, options: Options) -> Command {
     Command::Draw(Shape { id: options.id, kind, style: options.style })
 }
 
-fn parse_rect(rest: &str) -> Result<Command, ParseError> {
+fn parse_rect(rest: &str, display: u32) -> Result<Command, ParseError> {
     const USAGE: &str =
         "rect X1,Y1,X2,Y2 [COLOR] [fill C] [stroke C] [width N] [id NAME] with top-left before bottom-right";
-    let (numbers, options) = geometry_and_options(rest).ok_or_else(|| usage("rect", USAGE))?;
+    let (display, numbers, options) =
+        geometry_and_options(rest, display).ok_or_else(|| usage("rect", USAGE))?;
     match numbers.as_slice() {
         [x1, y1, x2, y2] if x2 > x1 && y2 > y1 => Ok(shape(
-            ShapeKind::Rect { top_left: Point::new(*x1, *y1), bottom_right: Point::new(*x2, *y2) },
+            ShapeKind::Rect {
+                top_left: Point::on_display(display, *x1, *y1),
+                bottom_right: Point::on_display(display, *x2, *y2),
+            },
             options,
         )),
         _ => Err(usage("rect", USAGE)),
     }
 }
 
-fn parse_circle(rest: &str) -> Result<Command, ParseError> {
+fn parse_circle(rest: &str, display: u32) -> Result<Command, ParseError> {
     const USAGE: &str = "circle CX,CY,R [COLOR] [fill C] [stroke C] [width N] [id NAME]";
-    let (numbers, options) = geometry_and_options(rest).ok_or_else(|| usage("circle", USAGE))?;
+    let (display, numbers, options) =
+        geometry_and_options(rest, display).ok_or_else(|| usage("circle", USAGE))?;
     match numbers.as_slice() {
-        [cx, cy, radius] if *radius > 0.0 => {
-            Ok(shape(ShapeKind::Circle { center: Point::new(*cx, *cy), radius: *radius }, options))
-        }
+        [cx, cy, radius] if *radius > 0.0 => Ok(shape(
+            ShapeKind::Circle { center: Point::on_display(display, *cx, *cy), radius: *radius },
+            options,
+        )),
         _ => Err(usage("circle", USAGE)),
     }
 }
 
-fn parse_line_shape(rest: &str) -> Result<Command, ParseError> {
+fn parse_line_shape(rest: &str, display: u32) -> Result<Command, ParseError> {
     const USAGE: &str = "line X1,Y1,X2,Y2 [COLOR] [stroke C] [width N] [id NAME] with distinct endpoints";
-    let (numbers, options) = geometry_and_options(rest).ok_or_else(|| usage("line", USAGE))?;
+    let (display, numbers, options) =
+        geometry_and_options(rest, display).ok_or_else(|| usage("line", USAGE))?;
     match numbers.as_slice() {
-        [x1, y1, x2, y2] if (x1, y1) != (x2, y2) => {
-            Ok(shape(ShapeKind::Line { from: Point::new(*x1, *y1), to: Point::new(*x2, *y2) }, options))
-        }
+        [x1, y1, x2, y2] if (x1, y1) != (x2, y2) => Ok(shape(
+            ShapeKind::Line {
+                from: Point::on_display(display, *x1, *y1),
+                to: Point::on_display(display, *x2, *y2),
+            },
+            options,
+        )),
         _ => Err(usage("line", USAGE)),
     }
 }
 
-fn parse_polyline(rest: &str) -> Result<Command, ParseError> {
+fn parse_polyline(rest: &str, display: u32) -> Result<Command, ParseError> {
     const USAGE: &str = "polyline X1,Y1 X2,Y2 [X3,Y3 ...] [COLOR] [stroke C] [width N] [id NAME]";
     let error = || usage("polyline", USAGE);
     let tokens: Vec<&str> = rest.split_whitespace().collect();
-    let point_count = tokens.iter().take_while(|token| parse_point(token).is_some()).count();
+    let points: Vec<Point> = tokens.iter().map_while(|token| parse_point(token, display)).collect();
+    let point_count = points.len();
     if point_count < 2 {
         return Err(error());
     }
-    let points = tokens[..point_count].iter().filter_map(|token| parse_point(token)).collect();
+    if !is_on_one_display(&points) {
+        return Err(error());
+    }
     let options = parse_options(tokens[point_count..].iter().copied()).ok_or_else(error)?;
     Ok(shape(ShapeKind::Polyline { points }, options))
 }
 
-fn parse_arc(rest: &str) -> Result<Command, ParseError> {
+fn parse_arc(rest: &str, display: u32) -> Result<Command, ParseError> {
     const USAGE: &str = "arc CX,CY,R,START,END [COLOR] [stroke C] [width N] [id NAME] with angles in degrees";
     let error = || usage("arc", USAGE);
     let mut tokens = rest.split_whitespace();
     // Angles may be negative, so this cannot use the non-negative geometry helper.
-    let numbers = tokens.next().and_then(parse_numbers).ok_or_else(error)?;
+    let (display, numbers) = tokens.next().map(|token| split_display(token, display)).ok_or_else(error)?;
+    let numbers = parse_numbers(numbers).ok_or_else(error)?;
     let options = parse_options(tokens).ok_or_else(error)?;
     match numbers.as_slice() {
         [cx, cy, radius, start, end] if *cx >= 0.0 && *cy >= 0.0 && *radius > 0.0 => Ok(shape(
             ShapeKind::Arc {
-                center: Point::new(*cx, *cy),
+                center: Point::on_display(display, *cx, *cy),
                 radius: *radius,
                 start_degrees: *start,
                 end_degrees: *end,
@@ -730,9 +826,11 @@ fn parse_arc(rest: &str) -> Result<Command, ParseError> {
     }
 }
 
-fn parse_label(rest: &str) -> Result<Command, ParseError> {
+fn parse_label(rest: &str, display: u32) -> Result<Command, ParseError> {
     const USAGE: &str = "label X,Y [COLOR] [size N] [id NAME] : TEXT";
     let error = || usage("label", USAGE);
+    // The colon of a display's number is not the one before the text.
+    let (display, rest) = split_display(rest, display);
     let (head, text) = rest.split_once(':').ok_or_else(error)?;
     let text = text.trim();
     if text.chars().count() > MAX_LABEL_CHARS {
@@ -742,7 +840,7 @@ fn parse_label(rest: &str) -> Result<Command, ParseError> {
         return Err(error());
     }
     let mut tokens = head.split_whitespace();
-    let origin = tokens.next().and_then(parse_point).ok_or_else(error)?;
+    let origin = tokens.next().and_then(|token| parse_point(token, display)).ok_or_else(error)?;
     let options = parse_options(tokens).ok_or_else(error)?;
     let size = options.size.unwrap_or(DEFAULT_LABEL_SIZE);
     Ok(shape(ShapeKind::Label { origin, text: text.to_owned(), size }, options))
@@ -1212,6 +1310,119 @@ mod tests {
     }
 
     #[test]
+    fn a_number_before_a_position_names_the_display_it_is_on() {
+        let on_second = |x, y| Point::on_display(2, x, y);
+        assert_eq!(
+            parse("click right 2:640,360.5"),
+            Command::Click { button: MouseButton::Right, count: 1, at: Some(on_second(640.0, 360.5)) }
+        );
+        assert_eq!(parse("click 1:640,360"), parse("click 640,360"));
+        assert_eq!(parse("zoom 3:10,20"), Command::Zoom(Point::on_display(3, 10.0, 20.0)));
+        // From one display to another.
+        let path = vec![on_second(10.0, 20.0), Point::new(30.0, 40.0)];
+        assert_eq!(parse("drag 2:10,20 30,40"), Command::Drag { button: MouseButton::Left, path });
+        let corners = Some((on_second(10.0, 20.0), on_second(300.0, 400.0)));
+        assert_eq!(
+            parse("wait until changed 2:10,20,300,400"),
+            wait(WaitCondition::Changed { region: corners }, 5000)
+        );
+        assert_eq!(parse("window display 2"), Command::Window(WindowAction::ToDisplay(2)));
+        for line in
+            ["click 0:1,1", "click 10:1,1", "click 2:-1,1", "click 2:", "click a:1,1", "move 2:+10,-5"]
+        {
+            assert!(parse_line(line).is_err(), "{line}");
+        }
+        assert!(is_usage_error("window display 0", "window") && is_usage_error("window display", "window"));
+    }
+
+    #[test]
+    fn positions_are_on_the_display_a_line_is_read_for() {
+        for line in [
+            "move N10,20",
+            "move N10,20 500",
+            "click right N10,20",
+            "drag N10,20 N30,40",
+            "scroll 300 at N10,20",
+            "zoom N10,20",
+            "wait until changed N10,20,30,40",
+            "grid board N10,20 N30,40 2x2",
+            "rect N10,20,30,40 red",
+            "circle N10,20,5",
+            "line N10,20,30,40",
+            "polyline N1,1 N2,2 N3,3 blue",
+            "arc N10,20,5,0,90",
+            "label N10,20 red : Тут: 5",
+        ] {
+            let (plain, numbered) = (line.replace('N', ""), line.replace('N', "2:"));
+            let expected = parse_line(&numbered);
+            assert!(expected.is_ok(), "{numbered}");
+            assert_eq!(parse_line_on(&plain, 2), expected, "{plain}");
+            assert_eq!(parse_line_on(&numbered, 3), expected, "{numbered}");
+        }
+    }
+
+    #[test]
+    fn a_line_on_display_holds_for_the_lines_after_it() {
+        assert_eq!(parse("on display 2"), Command::OnDisplay(2));
+        assert_eq!(parse("On Display  3"), Command::OnDisplay(3));
+        for line in [
+            "on",
+            "on 2",
+            "on display",
+            "on display 0",
+            "on display 10",
+            "on display 2 now",
+            "on display two",
+        ] {
+            assert!(is_usage_error(line, "on"), "{line}");
+        }
+        let batch = parse_batch("click 1,1\non display 2\nclick 2,2\nclick 3,3\non display 1\nclick 4,4");
+        let places: Vec<String> = batch
+            .expect("a batch")
+            .iter()
+            .filter_map(|command| match command {
+                Command::Click { at: Some(at), .. } => Some(at.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(places, ["1,1", "2,2 on display 2", "3,3 on display 2", "4,4"]);
+    }
+
+    #[test]
+    fn a_shape_is_on_the_display_its_position_names() {
+        let kind = |line: &str| match parse(line) {
+            Command::Draw(shape) => shape.kind,
+            other => panic!("`{line}` gave {other:?}"),
+        };
+        let on_second = |x, y| Point::on_display(2, x, y);
+        assert_eq!(
+            kind("rect 2:10,20,30,40 red"),
+            ShapeKind::Rect { top_left: on_second(10.0, 20.0), bottom_right: on_second(30.0, 40.0) }
+        );
+        assert_eq!(
+            kind("line 2:10,20,30,40"),
+            ShapeKind::Line { from: on_second(10.0, 20.0), to: on_second(30.0, 40.0) }
+        );
+        assert_eq!(
+            kind("circle 2:10,20,5"),
+            ShapeKind::Circle { center: on_second(10.0, 20.0), radius: 5.0 }
+        );
+        assert!(matches!(kind("arc 2:10,20,5,0,90"), ShapeKind::Arc { center, .. } if center.display() == 2));
+        for line in ["label 2:10,20 : Тут: 5", "label 2:10,20: Тут: 5"] {
+            let ShapeKind::Label { origin, text, .. } = kind(line) else { panic!("{line}") };
+            assert_eq!((origin, text.as_str()), (on_second(10.0, 20.0), "Тут: 5"));
+        }
+        assert!(
+            matches!(kind("polyline 2:1,1 2:2,2 red"), ShapeKind::Polyline { points } if points.len() == 2)
+        );
+        for line in ["rect 2:1,1,2,2", "circle 2:1,1,2", "polyline 2:1,1 2:2,2", "label 2:1,1 : A"] {
+            assert!(matches!(parse(line), Command::Draw(shape) if shape.display() == 2), "{line}");
+        }
+        assert!(is_usage_error("polyline 2:1,1 2,2", "polyline"));
+        assert!(is_usage_error("grid board 1,1 2:200,200 8x8", "grid"));
+    }
+
+    #[test]
     fn parses_drag_with_waypoints() {
         assert_eq!(
             parse("drag 1,2 3,4 5,6"),
@@ -1227,8 +1438,16 @@ mod tests {
 
     #[test]
     fn parses_scroll() {
-        assert_eq!(parse("scroll -120"), Command::Scroll { dy: -120, dx: 0 });
-        assert_eq!(parse("scroll 40,-8"), Command::Scroll { dy: 40, dx: -8 });
+        assert_eq!(parse("scroll -120"), Command::Scroll { dy: -120, dx: 0, at: None });
+        assert_eq!(parse("scroll 40,-8"), Command::Scroll { dy: 40, dx: -8, at: None });
+        let at = Some(Point::new(640.0, 400.0));
+        assert_eq!(parse("scroll 300 at 640,400"), Command::Scroll { dy: 300, dx: 0, at });
+        assert_eq!(parse("scroll 0,90 at 640,400"), Command::Scroll { dy: 0, dx: 90, at });
+        let at = Some(Point::on_display(2, 640.0, 400.0));
+        assert_eq!(parse("scroll -300 AT 2:640,400"), Command::Scroll { dy: -300, dx: 0, at });
+        for wrong in ["scroll 300 at", "scroll at 640,400", "scroll 300 at 640", "scroll 300 640,400"] {
+            assert!(is_usage_error(wrong, "scroll"), "{wrong}");
+        }
         assert!(is_usage_error("scroll", "scroll"));
         assert!(is_usage_error("scroll 1.5", "scroll"));
         assert!(is_usage_error("scroll 1,2,3", "scroll"));
@@ -1429,9 +1648,7 @@ mod tests {
         assert!(is_usage_error("find a\u{7}b", "find"));
         assert_eq!(parse("open Visual Studio Code"), Command::Open("Visual Studio Code".to_owned()));
         assert_eq!(parse("OPEN  Safari "), Command::Open("Safari".to_owned()));
-        for bad in
-            ["open", "open -a Terminal", "open /bin/sh", "open ../x", "open ~/x", "open a:b", "open .hidden"]
-        {
+        for bad in ["open", "open -a Terminal", "open ../x", "open a:b", "open .hidden"] {
             assert!(is_usage_error(bad, "open"), "{bad}");
         }
         assert!(is_usage_error(&format!("open {}", "a".repeat(81)), "open"));
@@ -1614,7 +1831,10 @@ mod tests {
     #[test]
     fn scroll_rejects_values_outside_i32() {
         assert!(is_usage_error("scroll 2147483648", "scroll"));
-        assert_eq!(parse("scroll 2147483647,-2147483648"), Command::Scroll { dy: i32::MAX, dx: i32::MIN });
+        assert_eq!(
+            parse("scroll 2147483647,-2147483648"),
+            Command::Scroll { dy: i32::MAX, dx: i32::MIN, at: None }
+        );
     }
 
     #[test]
@@ -2097,6 +2317,16 @@ mod tests {
             Command::Open("\u{c9}\u{c9}\u{c9}\u{c9}\u{c9}".to_owned())
         );
         assert!(is_usage_error("open https://\u{e9}.com", "open"));
+    }
+
+    #[test]
+    fn open_with_a_path_gives_an_open_path_command() {
+        for path in ["/Users/me/Договір 1.pdf", "~/Downloads", "/"] {
+            assert_eq!(parse(&format!("open {path}")), Command::OpenPath(path.to_owned()));
+        }
+        for bad in ["open /a\u{7}b".to_owned(), format!("open /{}", "x".repeat(super::MAX_PATH_CHARS))] {
+            assert!(is_usage_error(&bad, "open"), "{bad:?}");
+        }
     }
 
     #[test]

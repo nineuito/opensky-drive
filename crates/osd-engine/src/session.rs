@@ -6,14 +6,14 @@ use crate::line_stream::LineStream;
 use crate::protocol::{self, ServerEvent, SessionSettings};
 use crate::reply_mode::{ReplyMode, SharedReplyMode};
 use crate::task_desk::{self, MAX_ARGUMENTS};
-use crate::{EngineEvent, EngineInput};
+use crate::{DisplayPicture, EngineEvent, EngineInput, MAIN_DISPLAY};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// The service's error code for cancelling a reply that has already ended.
 const CANCEL_TOO_LATE: &str = "response_cancel_not_active";
-/// How many pictures stay in the conversation. Older ones are deleted so a long session does
-/// not fill the model's context with outdated screens.
+/// How many pictures of each display stay in the conversation. Older ones are deleted so a
+/// long session does not fill the model's context with outdated screens.
 const PICTURES_KEPT: usize = 3;
 
 /// Which tool a call is for.
@@ -53,8 +53,13 @@ pub struct Session {
     open_calls: HashMap<String, OpenCall>,
     /// Calls whose commands were handed to the app and whose result has not come back.
     awaiting_results: HashSet<String>,
-    pictures: VecDeque<String>,
+    /// The pictures in the conversation, for each display.
+    pictures: HashMap<u32, VecDeque<String>>,
     next_picture: u64,
+    /// The display the person works on, by the last picture of it.
+    display_in_use: u32,
+    /// The one they worked on when the last reply was asked for: its positions are there.
+    display_asked_about: u32,
     is_response_active: bool,
     /// A reply was requested and the service has not yet confirmed that it started.
     is_reply_requested: bool,
@@ -95,8 +100,10 @@ impl Session {
             reply_mode,
             open_calls: HashMap::new(),
             awaiting_results: HashSet::new(),
-            pictures: VecDeque::new(),
+            pictures: HashMap::new(),
             next_picture: 0,
+            display_in_use: MAIN_DISPLAY,
+            display_asked_about: MAIN_DISPLAY,
             is_response_active: false,
             is_reply_requested: false,
             is_cancel_pending: false,
@@ -110,7 +117,11 @@ impl Session {
     pub fn outgoing(&mut self, input: EngineInput) -> Vec<Value> {
         match input {
             EngineInput::Audio(samples) => vec![protocol::audio_append(&samples)],
-            EngineInput::Picture(jpeg) => self.picture(&jpeg),
+            EngineInput::Picture(picture) => {
+                self.display_in_use = picture.number;
+                self.labelled_picture(&picture, true)
+            }
+            EngineInput::OtherDisplay(picture) => self.labelled_picture(&picture, false),
             EngineInput::CallResult { call_id, report, picture, zoom, should_reply } => {
                 // A result for a call this connection never made belongs to an earlier
                 // session; the service would reject it.
@@ -120,14 +131,15 @@ impl Session {
                 let mut messages = vec![protocol::call_output(&call_id, &report)];
                 // The full picture first, so the enlarged one is the last thing the model sees.
                 for jpeg in [picture, zoom].into_iter().flatten() {
-                    messages.extend(self.picture(&jpeg));
+                    self.display_in_use = MAIN_DISPLAY;
+                    messages.extend(self.picture(MAIN_DISPLAY, &jpeg));
                 }
                 if should_reply {
                     messages.extend(self.request_reply());
                 }
                 messages
             }
-            EngineInput::Context(text) => vec![protocol::context_item(&text)],
+            EngineInput::Context(text) | EngineInput::Now(text) => vec![protocol::context_item(&text)],
             EngineInput::Text(text) => {
                 let mut messages = vec![protocol::text_item(&text)];
                 messages.extend(self.request_reply());
@@ -163,6 +175,8 @@ impl Session {
                 self.is_sound_unanswered = false;
                 vec![protocol::audio_clear()]
             }
+            // The end of a session is not up to it.
+            EngineInput::StartOver => Vec::new(),
             EngineInput::Cancel => {
                 self.is_reply_owed = false;
                 self.is_reply_owed_to_person = false;
@@ -215,7 +229,7 @@ impl Session {
                 let call = OpenCall {
                     call_id,
                     kind,
-                    lines: LineStream::default(),
+                    lines: LineStream::on_display(self.display_asked_about),
                     arguments: String::new(),
                     is_too_long: false,
                 };
@@ -333,14 +347,23 @@ impl Session {
         }
     }
 
-    /// Adds a picture and deletes the oldest ones beyond [`PICTURES_KEPT`].
-    fn picture(&mut self, jpeg: &[u8]) -> Vec<Value> {
+    /// Adds a picture after a text that says which display it shows, unless there is only one.
+    fn labelled_picture(&mut self, picture: &DisplayPicture, is_in_use: bool) -> Vec<Value> {
+        let label = picture.label(is_in_use);
+        let mut messages: Vec<Value> = label.iter().map(|label| protocol::context_item(label)).collect();
+        messages.extend(self.picture(picture.number, &picture.jpeg));
+        messages
+    }
+
+    /// Adds a picture of `display` and deletes its oldest ones beyond [`PICTURES_KEPT`].
+    fn picture(&mut self, display: u32, jpeg: &[u8]) -> Vec<Value> {
         self.next_picture += 1;
         let item_id = format!("osd_picture_{}", self.next_picture);
         let mut messages = vec![protocol::picture_item(&item_id, jpeg)];
-        self.pictures.push_back(item_id);
-        while self.pictures.len() > PICTURES_KEPT {
-            if let Some(oldest) = self.pictures.pop_front() {
+        let pictures = self.pictures.entry(display).or_default();
+        pictures.push_back(item_id);
+        while pictures.len() > PICTURES_KEPT {
+            if let Some(oldest) = pictures.pop_front() {
                 messages.push(protocol::delete_item(&oldest));
             }
         }
@@ -356,6 +379,7 @@ impl Session {
             return Vec::new();
         }
         self.is_reply_requested = true;
+        self.display_asked_about = self.display_in_use;
         let mode = if self.settings.is_text_only { ReplyMode::Text } else { self.reply_mode.get() };
         vec![protocol::response_create(mode)]
     }
@@ -543,11 +567,11 @@ mod tests {
         let mut session = session();
         for _ in 0..PICTURES_KEPT {
             assert_eq!(
-                types(&session.outgoing(EngineInput::Picture(vec![1]))),
+                types(&session.outgoing(EngineInput::Picture(vec![1].into()))),
                 vec!["conversation.item.create"]
             );
         }
-        let messages = session.outgoing(EngineInput::Picture(vec![1]));
+        let messages = session.outgoing(EngineInput::Picture(vec![1].into()));
         assert_eq!(types(&messages), vec!["conversation.item.create", "conversation.item.delete"]);
         assert_eq!(messages[1]["item_id"], "osd_picture_1");
     }
@@ -1100,10 +1124,45 @@ mod reply_tests {
     }
 
     #[test]
+    fn the_pictures_of_one_display_do_not_push_out_those_of_another() {
+        let mut session = session();
+        let ipad = |jpeg| DisplayPicture { number: 2, about: "the iPad".to_owned(), jpeg: vec![jpeg] };
+        let messages = session.outgoing(EngineInput::OtherDisplay(ipad(1)));
+        assert_eq!(types(&messages), ["conversation.item.create", "conversation.item.create"]);
+        assert_eq!(
+            messages[0]["item"]["content"][0]["text"],
+            "Display 2 as it is now, the iPad. Positions in it come after a line `on display 2`:"
+        );
+        let mut deleted = Vec::new();
+        for _ in 0..=PICTURES_KEPT {
+            deleted.extend(item_ids(
+                &session.outgoing(EngineInput::Picture(vec![1].into())),
+                "conversation.item.delete",
+            ));
+        }
+        assert_eq!(deleted, ["osd_picture_2"], "the first picture of the main display");
+    }
+
+    #[test]
+    fn the_lines_of_a_call_begin_with_the_display_its_reply_was_asked_about() {
+        let mut session = fresh_session();
+        let about = "the iPad".to_owned();
+        session.outgoing(EngineInput::Picture(DisplayPicture { number: 2, about, jpeg: vec![1] }));
+        session.outgoing(EngineInput::Reply);
+        session.outgoing(EngineInput::Picture(vec![1].into()));
+        session.incoming(r#"{"type":"response.created"}"#);
+        session.incoming(CALL_STARTED);
+        let delta = r#"{"type":"response.function_call_arguments.delta","item_id":"i1","delta":"{\"commands\":\"click 1,2\\nstop\"}"}"#;
+        let (_, events) = session.incoming(delta);
+        let line = |line: &str| EngineEvent::CommandLine { call_id: "c1".to_owned(), line: line.to_owned() };
+        assert_eq!(events, [line("on display 2"), line("click 1,2"), line("stop")]);
+    }
+
+    #[test]
     fn two_pictures_in_one_result_evict_the_oldest_two_in_order() {
         let mut session = session();
         for _ in 0..PICTURES_KEPT {
-            session.outgoing(EngineInput::Picture(vec![1]));
+            session.outgoing(EngineInput::Picture(vec![1].into()));
         }
         let messages = session.outgoing(result_with(Some(vec![1]), Some(vec![2]), false));
         let kinds: Vec<&str> = messages.iter().filter_map(|message| message["type"].as_str()).collect();
@@ -1133,7 +1192,7 @@ mod reply_tests {
             let zoom_id = created.last().cloned().unwrap_or_default();
             assert!(!deleted.contains(&zoom_id));
         }
-        assert_eq!(session.pictures.len(), PICTURES_KEPT);
+        assert_eq!(session.pictures[&MAIN_DISPLAY].len(), PICTURES_KEPT);
     }
 
     #[test]

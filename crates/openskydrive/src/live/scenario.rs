@@ -42,6 +42,8 @@ pub(super) struct Harness {
     work: mpsc::Receiver<Work>,
     inputs: UnboundedReceiver<EngineInput>,
     let_go: mpsc::Receiver<()>,
+    /// The replies shown on the Mac's screen.
+    captions: mpsc::Receiver<String>,
     ending: mpsc::Receiver<Ending>,
     shared: Arc<Shared>,
     /// The speaker's queue, without a speaker.
@@ -60,6 +62,11 @@ struct StartFlags {
 impl Harness {
     /// Starts a conductor with the options of `start` given as flags.
     pub(super) fn start(flags: &[&str]) -> Self {
+        Self::start_with_memory(flags, None)
+    }
+
+    /// As [`Self::start`], with a journal.
+    fn start_with_memory(flags: &[&str], memory: Option<Memory>) -> Self {
         let options = StartFlags::try_parse_from(std::iter::once("start").chain(flags.iter().copied()))
             .expect("the scenario's flags are valid")
             .options;
@@ -87,11 +94,19 @@ impl Harness {
             is_menu_open: AtomicBool::new(false),
             menu_seen: AtomicU64::new(0),
             reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
+            chosen_reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
             tutor_mode: osd_engine::tutor_mode::SharedTutorMode::default(),
+            asks_first: AtomicBool::new(false),
+            displays: Mutex::new(crate::displays::tests::only_the_mac()),
+            is_asking: AtomicBool::new(false),
+            is_on_phone: AtomicBool::new(false),
+            hub: Arc::default(),
+            preparation: Mutex::default(),
         });
         let (work, work_queue) = mpsc::channel();
         let (signals, signal_queue) = mpsc::channel();
         let (let_go, let_go_queue) = mpsc::channel();
+        let (captions, caption_queue) = mpsc::channel();
         let (ended, ending) = mpsc::channel();
         let playback = osd_audio::Playback::new(SAMPLE_RATE, SAMPLE_RATE);
         // Each scenario has its own flag, so scenarios running side by side never meet.
@@ -114,10 +129,16 @@ impl Harness {
             has_started: false,
             is_reply_active: false,
             is_reply_interrupted: false,
-            captions: None,
+            captions: Some(captions),
             meter: Arc::default(),
             board: None,
             instructed_tutor_mode: None,
+            memory,
+            brains: None,
+            unasked: Vec::new(),
+            last_words: String::new(),
+            undone: None,
+            show_phone_use: |_| {},
         };
         std::thread::spawn(move || {
             let _ = ended.send(conductor.run(signal_queue));
@@ -127,6 +148,7 @@ impl Harness {
             work: work_queue,
             inputs: input_queue,
             let_go: let_go_queue,
+            captions: caption_queue,
             ending,
             shared,
             playback,
@@ -243,6 +265,134 @@ mod tests {
             Step::Check("a reply is expected", |shared| shared.is_reply_expected.load(Ordering::SeqCst)),
             Step::Quiet,
         ]);
+    }
+
+    #[test]
+    fn a_request_to_be_answered_aloud_waits_for_the_voice_and_one_from_the_phone_does_not() {
+        let mut harness = Harness::start(&["--say", "open safari"]);
+        harness.shared.set_preparation(Preparation::Loading);
+        harness.play(vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            Step::Quiet,
+            Step::Check("the person sees what it waits for", |shared| {
+                shared.hud().is_some_and(|hud| hud.line.contains("ready to hear you"))
+            }),
+            event(EngineEvent::Preparing(Preparation::Done)),
+            Step::Work(Work::Say("open safari".to_owned())),
+            Step::Check("nothing is shown any more", |shared| shared.hud().is_none()),
+        ]);
+        let mut harness = Harness::start(&[]);
+        harness.shared.set_preparation(Preparation::Loading);
+        harness.play(vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            asked_on_the_phone("open safari"),
+            told_of_the_phone(),
+            Step::Work(Work::Picture),
+            Step::Work(Work::Say("open safari".to_owned())),
+        ]);
+    }
+
+    /// A journal of its own in `folder`, which never looks at the screen.
+    fn journal_in(folder: &tempfile::TempDir) -> Memory {
+        Memory::start(&folder.path().join("memory.sqlite"), true, None, || false).expect("a journal")
+    }
+
+    #[test]
+    fn what_was_said_in_an_earlier_session_can_be_recalled_in_a_later_one() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let is_context =
+            |input: &EngineInput| matches!(input, EngineInput::Context(text) if text.contains("It is "));
+        Harness::start_with_memory(&[], Some(journal_in(&folder))).play(vec![
+            event(EngineEvent::Ready),
+            Step::InputWhere("the time and the journal's end", is_context),
+            Step::Work(Work::Picture),
+            event(EngineEvent::UserText {
+                item_id: "i1".to_owned(),
+                text: "Відкрий кошторис для Олени".to_owned(),
+            }),
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            event(EngineEvent::AssistantText("Відкрила кошторис.".to_owned())),
+            reply_done("completed"),
+            Step::Quiet,
+        ]);
+        Harness::start_with_memory(&[], Some(journal_in(&folder))).play(vec![
+            event(EngineEvent::Ready),
+            Step::InputWhere("the end of the earlier session", |input| {
+                matches!(input, EngineInput::Context(text)
+                    if text.contains("кошторис для Олени") && text.contains("Відкрила кошторис."))
+            }),
+            Step::Work(Work::Picture),
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            event(EngineEvent::ToolCall {
+                call_id: "r1".to_owned(),
+                name: osd_memory::RECALL_TOOL.to_owned(),
+                arguments: r#"{"words":"кошторис"}"#.to_owned(),
+            }),
+            Step::InputWhere("what the journal has on it", |input| {
+                matches!(input, EngineInput::CallResult { call_id, report, should_reply: true, .. }
+                    if call_id == "r1" && report.contains("кошторис для Олени"))
+            }),
+            Step::Check("its result is awaited", |shared| shared.is_reply_expected.load(Ordering::SeqCst)),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
+    fn forgetting_everything_begins_a_new_conversation_that_knows_nothing() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let before = vec![
+            event(EngineEvent::Ready),
+            Step::InputWhere("the time", |input| matches!(input, EngineInput::Context(_))),
+            Step::Work(Work::Picture),
+            event(EngineEvent::UserText {
+                item_id: "i1".to_owned(), text: "Відкрий кошторис".to_owned()
+            }),
+            Step::Send(Signal::Forget),
+            Step::Input(EngineInput::Cancel),
+            Step::Input(EngineInput::StartOver),
+            Step::LetGo,
+            Step::Work(Work::Picture),
+        ];
+        let after = vec![
+            Step::InputWhere(
+                "the time and nothing else",
+                |input| matches!(input, EngineInput::Context(text) if text.contains("It is ") && !text.contains("кошторис")),
+            ),
+            Step::Work(Work::Picture),
+            Step::Quiet,
+        ];
+        Harness::start_with_memory(&[], Some(journal_in(&folder)))
+            .play(before.into_iter().chain(renewal_until_ready()).chain(after).collect());
+    }
+
+    #[test]
+    fn a_renewed_session_goes_on_from_what_was_said_while_nothing_is_written_down() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let memory = journal_in(&folder);
+        memory.record(Event::Asked("Відкрий кошторис"));
+        memory.switch(false);
+        let before = vec![
+            event(EngineEvent::Ready),
+            Step::InputWhere("the time and the journal's end", |input| {
+                matches!(input, EngineInput::Context(_))
+            }),
+            Step::Work(Work::Picture),
+            event(EngineEvent::UserText {
+                item_id: "i1".to_owned(), text: "Відкрий пошту".to_owned()
+            }),
+        ];
+        let after = vec![
+            Step::InputWhere("what was written before and what was said since", |input| {
+                matches!(input, EngineInput::Context(text)
+                    if text.contains("The person: Відкрий кошторис") && text.contains("User: Відкрий пошту"))
+            }),
+            Step::Work(Work::Picture),
+            Step::Quiet,
+        ];
+        Harness::start_with_memory(&[], Some(memory))
+            .play(before.into_iter().chain(renewal_until_ready()).chain(after).collect());
     }
 
     #[test]
@@ -884,6 +1034,109 @@ mod tests {
             Step::Work(Work::Reset),
             event(EngineEvent::Ready),
         ]
+    }
+
+    /// The model lets nobody in any more, which it says instead of an answer.
+    fn shut_out() -> Vec<Step> {
+        vec![
+            event(EngineEvent::Error("the plan is used up".to_owned())),
+            event(EngineEvent::ShutOut(Failure::PlanUsedUp)),
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            event(EngineEvent::AssistantText("Your ChatGPT plan is used up for now.".to_owned())),
+            reply_done("failed"),
+        ]
+    }
+
+    /// The person chose another model, which can answer.
+    fn another_model() -> Vec<Step> {
+        then(vec![event(EngineEvent::Switched("claude-haiku-5-5".to_owned()))], renewal_until_ready())
+    }
+
+    #[test]
+    fn a_request_the_model_was_shut_out_from_is_made_to_the_one_chosen_next() {
+        let asked = vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            Step::Work(Work::Say("find an ML course".to_owned())),
+        ];
+        let asked_again = vec![
+            Step::InputWhere("the conversation so far", |input| matches!(input, EngineInput::Context(_))),
+            Step::Work(Work::Picture),
+            Step::Work(Work::Picture),
+            Step::Work(Work::Say("find an ML course".to_owned())),
+            Step::Quiet,
+        ];
+        let steps = [asked, shut_out(), another_model(), asked_again].into_iter().flatten().collect();
+        Harness::start(&["--say", "find an ML course"]).play(steps);
+    }
+
+    #[test]
+    fn a_request_that_got_its_answer_after_all_is_not_made_again() {
+        let answered = vec![
+            event(EngineEvent::UserText { item_id: "i1".to_owned(), text: "Try it now".to_owned() }),
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            reply_done("completed"),
+        ];
+        let handed_over = vec![
+            Step::InputWhere("the conversation so far", |input| matches!(input, EngineInput::Context(_))),
+            Step::Work(Work::Picture),
+            Step::Quiet,
+        ];
+        let begun = vec![event(EngineEvent::Ready), Step::Work(Work::Picture)];
+        let steps = [begun, shut_out(), answered, another_model(), handed_over];
+        Harness::start(&[]).play(steps.into_iter().flatten().collect());
+    }
+
+    #[test]
+    fn what_was_stopped_or_forgotten_is_not_taken_up_by_the_model_chosen_next() {
+        let asked = || {
+            vec![
+                event(EngineEvent::Ready),
+                Step::Work(Work::Picture),
+                event(EngineEvent::UserText { item_id: "i1".to_owned(), text: "Try it now".to_owned() }),
+            ]
+        };
+        let context = Step::InputWhere(
+            "the conversation so far",
+            |input| matches!(input, EngineInput::Context(text) if text.contains("Try it now")),
+        );
+        let stopped = then(vec![Step::Send(Signal::StopKey)], interruption());
+        let after = vec![context, Step::Work(Work::Picture), Step::Quiet];
+        let steps = [asked(), shut_out(), stopped, another_model(), after];
+        Harness::start(&[]).play(steps.into_iter().flatten().collect());
+
+        let forgotten = vec![
+            Step::Send(Signal::Forget),
+            Step::Input(EngineInput::Cancel),
+            Step::Input(EngineInput::StartOver),
+            Step::LetGo,
+            Step::Work(Work::Picture),
+        ];
+        let after = vec![
+            Step::InputWhere(
+                "the new conversation",
+                |input| matches!(input, EngineInput::Context(text) if !text.contains("Try it now")),
+            ),
+            Step::Work(Work::Picture),
+            Step::Quiet,
+        ];
+        let steps = [asked(), forgotten, shut_out(), another_model(), after];
+        Harness::start(&[]).play(steps.into_iter().flatten().collect());
+    }
+
+    #[test]
+    fn a_task_waits_while_the_model_is_shut_out_and_goes_on_with_the_one_chosen_next() {
+        let is_waiting = Step::Check("the task waits", |shared| shared.task().is_paused());
+        let goes_on = vec![
+            Step::InputWhere(
+                "the task card and what to do next",
+                |input| matches!(input, EngineInput::Context(text) if text.contains("Carry on from the current step")),
+            ),
+            Step::Work(Work::Picture),
+            Step::Check("the task goes on", |shared| shared.task().is_running()),
+        ];
+        let steps = [planned_session(), shut_out(), vec![is_waiting, Step::Quiet], another_model(), goes_on];
+        Harness::start(&[]).play(steps.into_iter().flatten().collect());
     }
 
     fn finish_the_task() -> Vec<Step> {
@@ -1694,6 +1947,190 @@ mod tests {
             Step::Send(Signal::TaskStop),
             Step::Quiet,
         ]);
+    }
+
+    fn asked_on_the_phone(text: &str) -> Step {
+        Step::Send(Signal::Asked(text.to_owned()))
+    }
+
+    fn told_of_the_phone() -> Step {
+        Step::InputWhere(
+            "the note that the person is on their phone",
+            |input| matches!(input, EngineInput::Context(text) if text == ON_PHONE),
+        )
+    }
+
+    /// The conversation as the phone shows it.
+    fn lines_on_the_phone(harness: &Harness) -> Vec<(Speaker, String)> {
+        let (osd_remote::News::Hello { lines, .. }, _) = harness.shared.hub.listen() else {
+            panic!("a page that connects is told everything first")
+        };
+        lines.into_iter().map(|line| (line.from, line.text)).collect()
+    }
+
+    #[test]
+    fn a_request_from_the_phone_comes_before_what_is_going_on() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        harness.play(vec![
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            command("c1", "click 1,1"),
+            Step::Work(line("c1", "click 1,1", 0)),
+            asked_on_the_phone("Відкрий пошту"),
+            told_of_the_phone(),
+        ]);
+        harness.play(interruption());
+        harness.play(vec![
+            Step::Work(Work::Say("Відкрий пошту".to_owned())),
+            Step::Check("a reply is awaited", |shared| shared.is_reply_expected.load(Ordering::SeqCst)),
+            Step::Check("the task waits for the person", |shared| {
+                shared.task().is_open() && !shared.task().is_running()
+            }),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
+    fn on_the_phone_replies_are_written_there_until_the_person_is_back_at_the_mac() {
+        let mut harness = Harness::start(&[]);
+        harness.play(vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            asked_on_the_phone("Котра година?"),
+            told_of_the_phone(),
+            Step::Work(Work::Picture),
+            Step::Work(Work::Say("Котра година?".to_owned())),
+            Step::Check("replies are written", |shared| shared.reply_mode.get() == ReplyMode::Text),
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            event(EngineEvent::AssistantText("Десята.".to_owned())),
+            reply_done("completed"),
+            Step::Quiet,
+        ]);
+        let expected = [(Speaker::Person, "Котра година?"), (Speaker::Assistant, "Десята.")];
+        assert_eq!(lines_on_the_phone(&harness), expected.map(|(from, text)| (from, text.to_owned())));
+        assert!(harness.captions.try_recv().is_err(), "nobody reads it on the Mac's screen");
+        harness.play(vec![
+            Step::Send(Signal::BackAtMac),
+            Step::InputWhere("the note that they are back and replies are spoken", |input| {
+                matches!(input, EngineInput::Context(text)
+                    if text.starts_with(BACK_AT_MAC) && text.contains(ReplyMode::Voice.note()))
+            }),
+            Step::Check("replies are spoken", |shared| shared.reply_mode.get() == ReplyMode::Voice),
+            // Every key they press says so again.
+            Step::Send(Signal::BackAtMac),
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            event(EngineEvent::AssistantText("Вітаю.".to_owned())),
+            reply_done("completed"),
+            Step::Quiet,
+        ]);
+        assert_eq!(harness.captions.try_recv().as_deref(), Ok("Вітаю."));
+    }
+
+    #[test]
+    fn what_is_written_before_the_session_is_ready_waits_for_it() {
+        Harness::start(&[]).play(vec![
+            asked_on_the_phone("Відкрий пошту"),
+            asked_on_the_phone("і знайди лист від Олени"),
+            Step::Quiet,
+            event(EngineEvent::Ready),
+            told_of_the_phone(),
+            Step::Work(Work::Picture),
+            Step::Work(Work::Picture),
+            Step::Work(Work::Say("Відкрий пошту\nі знайди лист від Олени".to_owned())),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
+    fn what_is_written_while_the_session_is_renewed_is_asked_in_the_new_one_only() {
+        Harness::start(&[]).play(vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            Step::Send(Signal::Reconnecting),
+            Step::Input(EngineInput::Cancel),
+            Step::LetGo,
+            Step::Work(Work::Picture),
+            Step::Work(Work::Reset),
+            asked_on_the_phone("Відкрий пошту"),
+            Step::Quiet,
+            event(EngineEvent::Ready),
+            told_of_the_phone(),
+            // The conversation so far does not have the request too: that would show up here.
+            Step::Work(Work::Picture),
+            Step::Work(Work::Picture),
+            Step::Work(Work::Say("Відкрий пошту".to_owned())),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
+    fn a_stop_drops_what_still_waits_for_the_session() {
+        let mut harness = Harness::start(&[]);
+        harness.play(then(
+            vec![asked_on_the_phone("Відкрий пошту"), Step::Send(Signal::StopKey)],
+            interruption(),
+        ));
+        harness.play(vec![
+            event(EngineEvent::Ready),
+            told_of_the_phone(),
+            Step::Work(Work::Picture),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
+    fn a_task_word_from_the_phone_acts_at_once() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        harness.play(vec![asked_on_the_phone("Стоп"), told_of_the_phone()]);
+        harness.play(then_told(is_tell_that_it_is_stopped, "the text that says the task was stopped"));
+        harness.play(vec![Step::Check("the task has ended", |shared| !shared.task().is_open()), Step::Quiet]);
+    }
+
+    #[test]
+    fn a_word_from_the_phone_after_a_question_of_the_model_is_its_answer() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        harness.play(question_to_the_person());
+        harness.play(vec![
+            asked_on_the_phone("Скасуй"),
+            told_of_the_phone(),
+            Step::Work(Work::Picture),
+            Step::Work(Work::Say("Скасуй".to_owned())),
+            Step::Check("the task is still open", |shared| shared.task().is_open()),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
+    fn acting_from_the_phone_takes_a_running_task_over_first() {
+        let mut harness = Harness::start(&[]);
+        let (free, is_free) = mpsc::channel();
+        harness.play(planned_session());
+        harness.play(vec![
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            Step::Send(Signal::PhoneActs(free)),
+            told_of_the_phone(),
+        ]);
+        harness.play(interruption());
+        harness.play(vec![Step::WorkWhere("the text about the takeover", is_tell_that_the_person_took_over)]);
+        assert!(is_free.recv_timeout(PATIENCE).is_ok(), "the person may act now");
+        harness.play(vec![Step::Check("paused", |shared| shared.task().is_paused()), Step::Quiet]);
+    }
+
+    #[test]
+    fn acting_from_the_phone_while_nothing_goes_on_disturbs_nothing() {
+        let mut harness = Harness::start(&[]);
+        let (free, is_free) = mpsc::channel();
+        harness.play(vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            Step::Send(Signal::PhoneActs(free.clone())),
+            told_of_the_phone(),
+            Step::Send(Signal::PhoneActs(free)),
+            Step::Quiet,
+        ]);
+        assert_eq!(is_free.try_iter().count(), 2);
     }
 
     #[test]

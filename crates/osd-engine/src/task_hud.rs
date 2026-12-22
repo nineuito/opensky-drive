@@ -1,14 +1,20 @@
-//! What the task pill on the screen and the menu show of the running task: one short line
-//! (goal, step or round, active time, how to stop it) and how far the plan has come.
+//! What the pill on the screen and the menu show of the running task: one short line (goal, step
+//! or round, active time, how to stop it) and how far the plan has come. Before the person can be
+//! heard they show how far that is.
 //!
 //! Pure: the app draws it and passes the time in.
 
+use crate::Preparation;
 use crate::task::{PauseReason, Task, TaskState};
 use crate::task_desk::TaskDesk;
+use osd_speech::files::Progress;
 use std::time::Duration;
 
 /// The most characters of the goal shown.
 const MAX_GOAL_CHARS: usize = 40;
+/// Loading the speech models takes a second or two, or much longer when macOS has yet to prepare
+/// them, which it does once and after its own updates.
+const USUAL_LOADING: Duration = Duration::from_secs(5);
 
 /// What is shown of an open task.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +46,25 @@ pub fn hud(desk: &TaskDesk, now: Duration) -> Option<Hud> {
         _ => format!("{goal} · {place} · {time} · Esc Esc stops"),
     };
     Some(Hud { line, progress })
+}
+
+/// What to show while the person cannot be heard yet, when this `stage` has lasted for `time`.
+/// `None` once they can.
+pub fn preparing(stage: Preparation, time: Duration) -> Option<Hud> {
+    match stage {
+        Preparation::Fetching(Progress { done, total }) => {
+            let [done, total] =
+                [done, total].map(|bytes| u32::try_from(bytes / 1_000_000).unwrap_or(u32::MAX));
+            let line = format!("Fetching what I hear and speak with · {done} of {total} MB");
+            Some(Hud { line, progress: Some((done, total)) })
+        }
+        Preparation::Loading => {
+            let is_long = time > USUAL_LOADING;
+            let hint = if is_long { " · the first time it takes a minute or two" } else { "" };
+            Some(Hud { line: format!("Getting ready to hear you{hint}"), progress: None })
+        }
+        Preparation::Done => None,
+    }
 }
 
 /// Where the task is: the step being worked on, with the round when it repeats.
@@ -88,6 +113,22 @@ mod tests {
 
     const THREE_STEPS: &str =
         r#"{"goal":"find an ML course","steps":["open Safari","search","open the top result"]}"#;
+
+    #[test]
+    fn until_the_person_can_be_heard_they_see_how_far_that_is() {
+        let stage = Preparation::Fetching(Progress { done: 385_900_000, total: 771_705_518 });
+        assert_eq!(
+            preparing(stage, seconds(9)),
+            Some(Hud {
+                line: "Fetching what I hear and speak with · 385 of 771 MB".to_owned(),
+                progress: Some((385, 771)),
+            })
+        );
+        let loading = |time| preparing(Preparation::Loading, seconds(time)).map(|hud| hud.line);
+        assert_eq!(loading(1).as_deref(), Some("Getting ready to hear you"));
+        assert!(loading(20).is_some_and(|line| line.contains("a minute or two")));
+        assert_eq!(preparing(Preparation::Done, seconds(1)), None);
+    }
 
     #[test]
     fn no_task_shows_nothing() {

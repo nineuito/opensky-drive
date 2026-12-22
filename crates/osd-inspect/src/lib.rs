@@ -8,6 +8,7 @@ pub mod macos;
 pub mod read;
 pub mod video;
 
+use osd_command::MAIN_DISPLAY;
 use std::fmt::Write;
 
 /// A rectangle in global screen points.
@@ -71,6 +72,34 @@ pub enum InspectError {
     WindowRefused(&'static str),
 }
 
+/// Where an element is in the pictures of the displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureBox {
+    /// The number of the display whose picture it is in; the main one is 1.
+    pub display: u32,
+    /// Its left, top, right and bottom edges in pixels of that picture.
+    pub edges: [i64; 4],
+}
+
+impl PictureBox {
+    /// The middle of the box, in pixels of the picture.
+    pub fn middle(&self) -> (i64, i64) {
+        let [left, top, right, bottom] = self.edges;
+        ((left + right) / 2, (top + bottom) / 2)
+    }
+}
+
+/// The number of the display the window of `snapshot` is on: the main one unless its frame says
+/// otherwise.
+fn display_of_window(snapshot: &Snapshot, to_picture: impl Fn(Frame) -> Option<PictureBox>) -> u32 {
+    snapshot.root.frame.and_then(to_picture).map_or(MAIN_DISPLAY, |shown| shown.display)
+}
+
+/// Names `display` to a reader who takes everything to be on `expected`.
+fn unless_expected(display: u32, expected: u32) -> String {
+    if display == expected { String::new() } else { format!(" on display {display}") }
+}
+
 /// Where `window` puts a window inside the usable part of the screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
@@ -104,6 +133,20 @@ pub fn placed(area: Frame, placement: Placement) -> Frame {
     }
 }
 
+/// The frame of `window` once it is moved from the usable part of one display, `from`, to that
+/// of another, `to`: as large as it was unless it does not fit, and at the same place in the
+/// room around it.
+pub fn carried(window: Frame, from: Frame, to: Frame) -> Frame {
+    let along = |place: f64, size: f64, (from, room_before): (f64, f64), (to, room): (f64, f64)| {
+        let share = if room_before > size { (place - from) / (room_before - size) } else { 0.0 };
+        let size = size.min(room);
+        ((to + share.clamp(0.0, 1.0) * (room - size)).round(), size)
+    };
+    let (x, width) = along(window.x, window.width, (from.x, from.width), (to.x, to.width));
+    let (y, height) = along(window.y, window.height, (from.y, from.height), (to.y, to.height));
+    Frame { x, y, width, height }
+}
+
 /// Limits that keep the outline small enough to send to the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderLimits {
@@ -120,19 +163,26 @@ impl Default for RenderLimits {
 }
 
 /// Renders `snapshot` as an indented outline, one element per line:
-/// `Role "title" = "value" [left,top,right,bottom]`.
+/// `Role "title" = "value" [left,top,right,bottom]`. The first line names the display the window
+/// is on when it is not the main one.
 ///
 /// `to_picture` converts a screen frame to picture pixels and returns `None` for elements
-/// outside the picture; those are listed without coordinates. Containers that carry no text
+/// outside every picture; those are listed without coordinates. Containers that carry no text
 /// are left out and their children are shown in their place.
 pub fn render(
     snapshot: &Snapshot,
-    to_picture: impl Fn(Frame) -> Option<[i64; 4]>,
+    to_picture: impl Fn(Frame) -> Option<PictureBox>,
     limits: RenderLimits,
 ) -> String {
     let mut lines = Vec::new();
-    collect(&snapshot.root, 0, &to_picture, limits.max_text, &mut lines);
-    let mut out = format!("Frontmost app: {}\n", snapshot.app_name);
+    let display = display_of_window(snapshot, &to_picture);
+    let to_edges = |frame| {
+        let PictureBox { display: shown_on, edges: [left, top, right, bottom] } = to_picture(frame)?;
+        Some(format!("[{left},{top},{right},{bottom}]{}", unless_expected(shown_on, display)))
+    };
+    collect(&snapshot.root, 0, &to_edges, limits.max_text, &mut lines);
+    let place = unless_expected(display, MAIN_DISPLAY);
+    let mut out = format!("Frontmost app: {}{place}\n", snapshot.app_name);
     for line in lines.iter().take(limits.max_lines) {
         out.push_str(line);
         out.push('\n');
@@ -147,7 +197,7 @@ pub fn render(
 fn collect(
     element: &Element,
     depth: usize,
-    to_picture: &impl Fn(Frame) -> Option<[i64; 4]>,
+    to_edges: &impl Fn(Frame) -> Option<String>,
     max_text: usize,
     lines: &mut Vec<String>,
 ) {
@@ -166,8 +216,8 @@ fn collect(
         } else if let Some(value) = value {
             let _ = write!(line, " = \"{}\"", shorten(value, max_text));
         }
-        if let Some([left, top, right, bottom]) = element.frame.and_then(to_picture) {
-            let _ = write!(line, " [{left},{top},{right},{bottom}]");
+        if let Some(edges) = element.frame.and_then(to_edges) {
+            let _ = write!(line, " {edges}");
         }
         lines.push(line);
         depth + 1
@@ -175,7 +225,7 @@ fn collect(
         depth
     };
     for child in &element.children {
-        collect(child, child_depth, to_picture, max_text, lines);
+        collect(child, child_depth, to_edges, max_text, lines);
     }
 }
 
@@ -349,13 +399,41 @@ mod tests {
         Snapshot { app_name: "Notes".to_owned(), bundle_id: None, process_id: 1, root }
     }
 
-    fn whole(frame: Frame) -> Option<[i64; 4]> {
-        Some([
-            frame.x as i64,
-            frame.y as i64,
-            (frame.x + frame.width) as i64,
-            (frame.y + frame.height) as i64,
-        ])
+    #[test]
+    fn a_window_keeps_its_size_and_its_side_on_another_display() {
+        let mac = Frame { x: 0.0, y: 33.0, width: 1470.0, height: 862.0 };
+        let ipad = Frame { x: 1470.0, y: 0.0, width: 1314.0, height: 985.0 };
+        let at = |x, y, width, height| Frame { x, y, width, height };
+        // In the top left corner, in the middle, and in the bottom right corner.
+        assert_eq!(carried(at(0.0, 33.0, 800.0, 600.0), mac, ipad), at(1470.0, 0.0, 800.0, 600.0));
+        assert_eq!(carried(at(335.0, 164.0, 800.0, 600.0), mac, ipad), at(1727.0, 193.0, 800.0, 600.0));
+        assert_eq!(carried(at(670.0, 295.0, 800.0, 600.0), mac, ipad), at(1984.0, 385.0, 800.0, 600.0));
+    }
+
+    #[test]
+    fn a_window_too_large_for_another_display_is_made_to_fit() {
+        let mac = Frame { x: 0.0, y: 33.0, width: 1470.0, height: 862.0 };
+        let small = Frame { x: -1024.0, y: 0.0, width: 1024.0, height: 700.0 };
+        assert_eq!(carried(mac, mac, small), small);
+        let past_the_edge = Frame { x: -300.0, y: 2000.0, width: 500.0, height: 400.0 };
+        let moved = carried(past_the_edge, mac, small);
+        assert_eq!(moved, Frame { x: -1024.0, y: 300.0, width: 500.0, height: 400.0 });
+    }
+
+    fn whole(frame: Frame) -> Option<PictureBox> {
+        let edges =
+            [frame.x as i64, frame.y as i64, (frame.x + frame.width) as i64, (frame.y + frame.height) as i64];
+        Some(PictureBox { display: 1, edges })
+    }
+
+    #[test]
+    fn a_window_on_another_display_says_so_once() {
+        let mut window = leaf("Window", Some("Shop"), None);
+        window.children = vec![leaf("Button", Some("Send"), None)];
+        let second = |frame| whole(frame).map(|shown| PictureBox { display: 2, ..shown });
+        let text = render(&snapshot(window), second, RenderLimits::default());
+        assert!(text.starts_with("Frontmost app: Notes on display 2\n"), "{text}");
+        assert_eq!(text.matches("display").count(), 1, "{text}");
     }
 
     #[test]

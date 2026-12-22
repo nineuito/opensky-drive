@@ -1,7 +1,9 @@
 //! Bookkeeping for one batch of commands from the model, and the checks that stop a batch.
 
-use osd_command::{Command, ParseError, Point};
-use osd_input::{InputError, PictureGeometry, ScreenPoint};
+use osd_command::{Command, MAIN_DISPLAY, ParseError, Point};
+use osd_input::{DesktopGeometry, InputError, ScreenPoint};
+use std::collections::HashMap;
+use std::time::Instant;
 
 /// The failure recorded when the pointer is not where the last command left it.
 pub const MOUSE_MOVED: &str = "the user moved the mouse, so the remaining commands were not run";
@@ -11,6 +13,10 @@ pub const INTERRUPTED: &str = "the user started speaking, so the remaining comma
 
 /// The failure recorded when the person used the keyboard while a batch was running.
 pub const PERSON_TYPED: &str = "the user pressed a key, so the remaining commands were not run";
+
+/// The failure recorded when a position is on a display that is no longer where the picture
+/// showed it.
+pub const DISPLAYS_CHANGED: &str = "the displays have just changed, so positions from the last pictures are no longer right and nothing was done; take positions from the new pictures";
 
 /// The failure recorded when a batch's text arrived cut off or malformed.
 pub const CUT_OFF: &str =
@@ -46,6 +52,8 @@ pub fn loggable(line: &str) -> String {
             Ok(Command::OpenAddress(address)) => {
                 format!("open {}", osd_command::web_address::loggable_address(&address))
             }
+            // So can the name of a file.
+            Ok(Command::OpenPath(path)) => format!("open <path of {} characters>", path.chars().count()),
             // What is filled in or picked can be private, like typed text.
             Ok(Command::Element { number, action: osd_command::ElementAction::Fill(text) }) => {
                 format!("fill #{number} <{} characters>", text.chars().count())
@@ -187,32 +195,24 @@ pub fn pointer_places(
     command: &osd_command::Command,
     is_button_held: bool,
     pointer: ScreenPoint,
-    geometry: PictureGeometry,
+    geometry: &DesktopGeometry,
 ) -> Result<Vec<ScreenPoint>, InputError> {
     use osd_command::{Command, HoldTarget, MoveTarget};
-    let at = |point: &Point| geometry.to_screen(*point).map(|place| inside(place, geometry));
+    let at = |point: &Point| geometry.to_screen(*point);
     match command {
-        Command::Click { at: Some(point), .. } => Ok(vec![at(point)?]),
-        Command::Click { at: None, .. } | Command::Scroll { .. } | Command::Hold(HoldTarget::Button(_)) => {
-            Ok(vec![pointer])
+        Command::Click { at: Some(point), .. } | Command::Scroll { at: Some(point), .. } => {
+            Ok(vec![at(point)?])
         }
+        Command::Click { at: None, .. }
+        | Command::Scroll { at: None, .. }
+        | Command::Hold(HoldTarget::Button(_)) => Ok(vec![pointer]),
         Command::Drag { path, .. } => path.iter().map(at).collect(),
         Command::Move { target: MoveTarget::Absolute(point), .. } if is_button_held => Ok(vec![at(point)?]),
         Command::Move { target: MoveTarget::Relative { dx, dy }, .. } if is_button_held => {
-            Ok(vec![inside(geometry.offset(pointer, *dx, *dy), geometry)])
+            Ok(vec![geometry.offset(pointer, *dx, *dy)])
         }
         _ => Ok(Vec::new()),
     }
-}
-
-/// Pulls a place on the far edge of the picture's display just inside it. The pointer cannot
-/// leave the display, so a click aimed at the edge lands on the last row or column, and it
-/// is the window there that has to be found.
-fn inside(place: ScreenPoint, geometry: PictureGeometry) -> ScreenPoint {
-    const MARGIN: f64 = 0.5;
-    let right = geometry.display_origin.x + geometry.width * geometry.points_per_pixel - MARGIN;
-    let bottom = geometry.display_origin.y + geometry.height * geometry.points_per_pixel - MARGIN;
-    ScreenPoint { x: place.x.min(right), y: place.y.min(bottom) }
 }
 
 /// The bundle identifier of the packaged app.
@@ -230,11 +230,13 @@ pub fn is_protected_bundle(bundle_id: &str) -> bool {
     is_protected_app(Some(bundle_id))
 }
 
-/// Tells the model how to read an enlarged picture: which part of the full picture it shows
-/// and how to turn a position in it back into full-picture coordinates.
-pub fn zoom_note(region: osd_capture::Region) -> String {
+/// Tells the model how to read an enlarged picture of the display with this `number`: which
+/// part of the full picture it shows and how to turn a position in it back into full-picture
+/// coordinates.
+pub fn zoom_note(number: u32, region: osd_capture::Region) -> String {
+    let of_display = if number == MAIN_DISPLAY { String::new() } else { format!(" of display {number}") };
     format!(
-        "The last picture is enlarged {factor:.0} times. It shows the part of the full picture from {left:.0},{top:.0} to {right:.0},{bottom:.0}. \
+        "The last picture of this result is enlarged {factor:.0} times. It shows the part of the full picture{of_display} from {left:.0},{top:.0} to {right:.0},{bottom:.0}. \
          For a point at ZX,ZY in the enlarged picture, the full-picture position is X = {left:.0} + ZX / {factor:.0}, Y = {top:.0} + ZY / {factor:.0}. \
          Commands always use full-picture coordinates.",
         factor = osd_capture::ZOOM_FACTOR,
@@ -271,6 +273,11 @@ impl Transcript {
             self.lines.pop_front();
         }
         self.lines.push_back(format!("{speaker}: {text}"));
+    }
+
+    /// Forgets all of it.
+    pub fn clear(&mut self) {
+        self.lines.clear();
     }
 
     /// The background message for a renewed session, or `None` when nothing was said yet.
@@ -423,6 +430,23 @@ pub fn aimed_points(targets: &[String], positions: &[Option<(u32, u32)>]) -> Res
         .collect()
 }
 
+/// True for a command that may set something on the screen in motion.
+pub fn can_stir(command: &Command) -> bool {
+    !command.is_annotation()
+        && !matches!(
+            command,
+            Command::Stop
+                | Command::OnDisplay(_)
+                | Command::Grid { .. }
+                | Command::Zoom(_)
+                | Command::Find(_)
+                | Command::Inspect
+                | Command::Read
+                | Command::Sleep { .. }
+                | Command::Wait { .. }
+        )
+}
+
 /// What happened while running one batch.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct CallLog {
@@ -430,6 +454,8 @@ pub struct CallLog {
     failure: Option<String>,
     notes: String,
     expected_pointer: Option<Point>,
+    /// The display positions are on that do not say which, unless it is the main one.
+    display: Option<u32>,
     zoom: Option<Point>,
     zoom_note: Option<String>,
     follows_text: bool,
@@ -439,8 +465,12 @@ pub struct CallLog {
     /// The number of the last `read` in this call: its numbers reach the model only with
     /// the result.
     last_read: Option<u64>,
-    /// The thumbnail of the picture the model had when the call began.
-    before: Vec<u8>,
+    /// The thumbnails of the pictures the model had when the call began, by display.
+    before: HashMap<u32, Vec<u8>>,
+    /// The display the last command used the pointer on, unless it used the keyboard.
+    pointed_at: Option<u32>,
+    /// When a line last did something that may still be moving on the screen.
+    stirred_at: Option<Instant>,
 }
 
 impl CallLog {
@@ -456,15 +486,57 @@ impl CallLog {
         }
     }
 
-    /// Keeps the thumbnail of the picture the model had when the call began: what a
-    /// `wait until changed` compares with.
-    pub fn set_before(&mut self, thumbnail: &[u8]) {
-        self.before = thumbnail.to_vec();
+    /// Keeps the thumbnails of the pictures the model had when the call began, by display: what
+    /// a `wait until changed` compares with.
+    pub fn set_before(&mut self, thumbnails: HashMap<u32, Vec<u8>>) {
+        self.before = thumbnails;
     }
 
-    /// The thumbnail kept by [`CallLog::set_before`]; empty when there was none.
-    pub fn before(&self) -> &[u8] {
-        &self.before
+    /// Replaces the thumbnail of one display.
+    pub fn set_before_of(&mut self, display: u32, thumbnail: Vec<u8>) {
+        self.before.insert(display, thumbnail);
+    }
+
+    /// The thumbnail kept of a display; empty when there was none.
+    pub fn before(&self, display: u32) -> &[u8] {
+        self.before.get(&display).map_or(&[], Vec::as_slice)
+    }
+
+    /// The display that positions are on in the lines to come, unless they say another.
+    pub fn display(&self) -> u32 {
+        self.display.unwrap_or(MAIN_DISPLAY)
+    }
+
+    /// Goes on with the lines to come on `display`.
+    pub fn go_on_display(&mut self, display: u32) {
+        self.display = Some(display);
+        self.pointed_at = Some(display);
+    }
+
+    /// Remembers which display the command just run used the pointer on, if it did.
+    pub fn set_pointed_at(&mut self, display: Option<u32>) {
+        self.pointed_at = display;
+    }
+
+    /// The display the last command used the pointer on, unless it used the keyboard.
+    pub fn pointed_at(&self) -> Option<u32> {
+        self.pointed_at
+    }
+
+    /// Notes that what was done just now may have set something on the screen in motion.
+    pub fn stir(&mut self) {
+        self.stirred_at = Some(Instant::now());
+    }
+
+    /// Notes that the screen was seen to be at rest.
+    pub fn rest(&mut self) {
+        self.stirred_at = None;
+    }
+
+    /// When a line last did something that may still be moving on the screen. `None` when none
+    /// did, or the screen was seen at rest since.
+    pub fn stirred_at(&self) -> Option<Instant> {
+        self.stirred_at
     }
 
     /// True when the line before this one typed text.
@@ -567,8 +639,7 @@ impl CallLog {
     fn click_miss_note(&self) -> Option<String> {
         let point = self.clicked.filter(|_| self.is_screen_unchanged && self.failure.is_none())?;
         Some(format!(
-            "The screen looks the same as before the click at {:.0},{:.0}. A small effect, such as a caret or a tick, may not show. If a visible change was expected, the click may have missed: look at the picture and aim again before going on.",
-            point.x, point.y
+            "The screen looks the same as before the click at {point:.0}. A small effect, such as a caret or a tick, may not show. If a visible change was expected, the click may have missed: look at the picture and aim again before going on."
         ))
     }
 
@@ -593,7 +664,7 @@ impl CallLog {
             ),
         };
         if let Some(pointer) = pointer {
-            report.push_str(&format!(" Pointer at {:.0},{:.0}.", pointer.x, pointer.y));
+            report.push_str(&format!(" Pointer at {pointer:.0}."));
         }
         match frontmost {
             Some(app) => report.push_str(&format!(" The frontmost app is {app}; keys and text go there.")),
@@ -672,20 +743,20 @@ mod tests {
     }
 
     /// A picture half the size of a display that starts at 100,50.
-    fn half_size_picture() -> PictureGeometry {
-        PictureGeometry {
+    fn half_size_picture() -> DesktopGeometry {
+        DesktopGeometry::from(osd_input::PictureGeometry {
             display_origin: ScreenPoint { x: 100.0, y: 50.0 },
             points_per_pixel: 2.0,
             width: 800.0,
             height: 500.0,
-        }
+        })
     }
 
     const ELSEWHERE: ScreenPoint = ScreenPoint { x: -400.0, y: 300.0 };
 
     fn places(line: &str, is_button_held: bool) -> Vec<ScreenPoint> {
         let command = osd_command::parse_line(line).expect(line);
-        pointer_places(&command, is_button_held, ELSEWHERE, half_size_picture()).expect(line)
+        pointer_places(&command, is_button_held, ELSEWHERE, &half_size_picture()).expect(line)
     }
 
     #[test]
@@ -740,7 +811,7 @@ mod tests {
     #[test]
     fn a_position_outside_the_picture_is_an_error_not_an_unchecked_click() {
         let command = osd_command::parse_line("click 801,10").expect("parses");
-        assert!(pointer_places(&command, false, ELSEWHERE, half_size_picture()).is_err());
+        assert!(pointer_places(&command, false, ELSEWHERE, &half_size_picture()).is_err());
     }
 
     #[test]
@@ -754,6 +825,32 @@ mod tests {
         let report = log.report(None, true, Some("Safari"));
         assert!(report.contains("looks the same as before the click at 640,400"), "{report}");
         assert!(report.contains("may have missed"), "a guess, never stated as a fact");
+    }
+
+    #[test]
+    fn only_lines_that_act_on_the_screen_can_set_it_in_motion() {
+        let can = |line: &str| can_stir(&osd_command::parse_line(line).expect(line));
+        for line in
+            ["click 1,2", "press return", "scroll 200", "text hi", "open Notes", "window left", "release"]
+        {
+            assert!(can(line), "{line}");
+        }
+        for line in ["rect 1,2,3,4", "clear", "zoom 1,2", "read", "inspect", "sleep 300", "wait until still"]
+        {
+            assert!(!can(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_screen_seen_at_rest_is_in_motion_again_after_the_next_action() {
+        let mut log = CallLog::default();
+        assert_eq!(log.stirred_at(), None);
+        log.stir();
+        assert!(log.stirred_at().is_some());
+        log.rest();
+        assert_eq!(log.stirred_at(), None);
+        log.stir();
+        assert!(log.stirred_at().is_some());
     }
 
     #[test]
@@ -864,7 +961,7 @@ mod tests {
     #[test]
     fn the_zoom_note_gives_the_way_back_to_full_coordinates() {
         let region = osd_capture::zoom_region(600.0, 300.0, 1200.0, 900.0);
-        let note = zoom_note(region);
+        let note = zoom_note(1, region);
         assert!(note.contains("from 400,150 to 800,450"));
         assert!(note.contains("X = 400 + ZX / 3, Y = 150 + ZY / 3"));
     }
@@ -1198,10 +1295,37 @@ mod tests {
     #[test]
     fn the_zoom_note_handles_a_region_at_the_corner() {
         let region = osd_capture::zoom_region(0.0, 0.0, 1200.0, 900.0);
-        let note = zoom_note(region);
+        let note = zoom_note(1, region);
         assert!(note.contains("from 0,0 to "));
         assert!(note.contains("X = 0 + ZX / 3, Y = 0 + ZY / 3"));
         assert!(note.ends_with("Commands always use full-picture coordinates."));
+    }
+
+    #[test]
+    fn the_zoom_note_names_another_display() {
+        let note = zoom_note(2, osd_capture::zoom_region(600.0, 300.0, 1200.0, 900.0));
+        assert!(note.contains("the full picture of display 2 from 400,150 to 800,450"), "{note}");
+        assert!(note.contains("Y = 150 + ZY / 3."), "{note}");
+    }
+
+    #[test]
+    fn the_report_names_another_display_with_the_places_on_it() {
+        let mut log = CallLog::default();
+        log.record_click(Point::on_display(2, 640.4, 400.0));
+        log.set_screen_unchanged();
+        let report = log.report(Some(Point::on_display(2, 640.4, 400.0)), true, None);
+        assert!(report.contains("Pointer at 640,400 on display 2."), "{report}");
+        assert!(report.contains("as before the click at 640,400 on display 2."), "{report}");
+    }
+
+    #[test]
+    fn a_call_goes_on_where_a_line_says_and_that_is_the_display_in_use() {
+        let mut log = CallLog::default();
+        assert_eq!((log.display(), log.pointed_at()), (1, None));
+        log.go_on_display(2);
+        assert_eq!((log.display(), log.pointed_at()), (2, Some(2)));
+        log.set_pointed_at(None);
+        assert_eq!(log.display(), 2, "typing does not change where positions are");
     }
 
     #[test]

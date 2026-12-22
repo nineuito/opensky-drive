@@ -5,7 +5,7 @@
 //! the bottom-left cell, letters go right and numbers go up. A flipped grid is seen from
 //! the other side: `a1` is the top-right cell.
 
-use crate::Point;
+use crate::{MAIN_DISPLAY, Point};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -147,12 +147,22 @@ impl Grids {
     /// # Errors
     /// Returns a [`GridError`] when a named grid or cell does not exist.
     pub fn resolve(&self, line: &str) -> Result<String, GridError> {
+        self.resolve_on(line, MAIN_DISPLAY)
+    }
+
+    /// The same for a line whose other positions are on `display`: a cell on another one is
+    /// written with the number of its display.
+    ///
+    /// # Errors
+    /// Returns a [`GridError`] when a named grid or cell does not exist.
+    pub fn resolve_on(&self, line: &str, display: u32) -> Result<String, GridError> {
         let trimmed = line.trim();
         let mut words = trimmed.split_whitespace();
         let verb = words.next().unwrap_or_default().to_ascii_lowercase();
         let tokens: Vec<&str> = trimmed.split_whitespace().collect();
         if verb == "wait" {
-            return self.resolve_wait(&tokens).map(|resolved| resolved.unwrap_or_else(|| line.to_owned()));
+            let resolved = self.resolve_wait(&tokens, display)?;
+            return Ok(resolved.unwrap_or_else(|| line.to_owned()));
         }
         // `click on …` and the like describe a target in words, which stay as they are.
         let is_described = tokens.iter().any(|token| token.eq_ignore_ascii_case("on"));
@@ -164,7 +174,7 @@ impl Grids {
         for token in &tokens {
             match self.cell_point(token)? {
                 Some(point) => {
-                    resolved.push(format!("{},{}", round(point.x), round(point.y)));
+                    resolved.push(point.written_on(display));
                     changed = true;
                 }
                 None => resolved.push((*token).to_owned()),
@@ -174,7 +184,7 @@ impl Grids {
     }
 
     /// `wait until changed NAME [up to MS]` with the grid's corners, if it names a grid.
-    fn resolve_wait(&self, tokens: &[&str]) -> Result<Option<String>, GridError> {
+    fn resolve_wait(&self, tokens: &[&str], display: u32) -> Result<Option<String>, GridError> {
         let [wait, until, changed, name, rest @ ..] = tokens else { return Ok(None) };
         let is_until_changed = until.eq_ignore_ascii_case("until") && changed.eq_ignore_ascii_case("changed");
         // Corners, or `up to`, are not a grid name.
@@ -182,13 +192,8 @@ impl Grids {
             return Ok(None);
         }
         let grid = self.get(name).ok_or_else(|| GridError::UnknownGrid((*name).to_owned()))?;
-        let corners = format!(
-            "{},{},{},{}",
-            round(grid.top_left.x),
-            round(grid.top_left.y),
-            round(grid.bottom_right.x),
-            round(grid.bottom_right.y)
-        );
+        let (first, second) = (grid.top_left, grid.bottom_right);
+        let corners = format!("{},{}", first.written_on(display), second.written_on(second.display()));
         let mut words = vec![(*wait).to_owned(), (*until).to_owned(), (*changed).to_owned(), corners];
         words.extend(rest.iter().map(|word| (*word).to_owned()));
         Ok(Some(words.join(" ")))
@@ -214,12 +219,6 @@ fn last_cell(grid: &Grid) -> String {
     format!("{letter}{}", grid.rows)
 }
 
-/// A coordinate to two decimals, without trailing zeros.
-fn round(value: f64) -> String {
-    let rounded = (value * 100.0).round() / 100.0;
-    format!("{rounded}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +237,27 @@ mod tests {
         let mut grids = Grids::default();
         grids.set("board", board(false)).expect("room");
         grids
+    }
+
+    #[test]
+    fn a_grid_on_another_display_gives_positions_there() {
+        let mut grids = Grids::default();
+        let corner = |x, y| Point::on_display(2, x, y);
+        let grid = Grid { top_left: corner(100.0, 50.0), bottom_right: corner(900.0, 850.0), ..board(false) };
+        grids.set("board", grid).expect("room");
+        assert_eq!(grids.resolve("click board:a1").as_deref(), Ok("click 2:150,800"));
+        assert_eq!(grids.resolve("click 2:150,800").as_deref(), Ok("click 2:150,800"));
+        assert_eq!(
+            grids.resolve("wait until changed board").as_deref(),
+            Ok("wait until changed 2:100,50,900,850")
+        );
+        assert_eq!(grids.resolve_on("click board:a1", 2).as_deref(), Ok("click 150,800"));
+        assert_eq!(
+            grids.resolve_on("wait until changed board", 2).as_deref(),
+            Ok("wait until changed 100,50,900,850")
+        );
+        grids.set("board", board(false)).expect("room");
+        assert_eq!(grids.resolve_on("drag board:a1 5,5", 2).as_deref(), Ok("drag 1:150,800 5,5"));
     }
 
     #[test]

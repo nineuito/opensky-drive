@@ -10,6 +10,7 @@ use super::{
     player_frame_on,
 };
 use crate::batch;
+use crate::live::sight::Sight;
 use crate::live::{BOARD_WAIT, IS_SHUTTING_DOWN, Worker, protected_frontmost_app};
 use crate::session_log;
 use osd_board::frame::{self, FramePicture, Mark};
@@ -17,7 +18,6 @@ use osd_board::page::BlockOutcome;
 use osd_board::state::BoardContents;
 use osd_board::{Block, BoardCall, BoardHandle, Outcome};
 use osd_capture::TextLine;
-use osd_capture::macos::ScreenCapturer;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -188,7 +188,7 @@ impl Worker {
         title: Option<String>,
         marks: Vec<Mark>,
         turn: u64,
-        capturer: &mut Option<ScreenCapturer>,
+        sight: &mut Sight,
     ) -> String {
         let started = Instant::now();
         let since = board.generation();
@@ -229,7 +229,7 @@ impl Worker {
         let is_fresh = kept.is_none();
         let (jpeg, lines, pause) = match kept {
             Some((jpeg, lines)) => (jpeg, lines, FramePause::default()),
-            None => match self.capture_front_frame(plan, turn, capturer) {
+            None => match self.capture_front_frame(plan, turn, sight) {
                 FreshFrame::Captured { jpeg, pause } => (jpeg, None, pause),
                 FreshFrame::AdPlaying => {
                     session_log::record("board", "frame not shown: an ad is still playing");
@@ -243,7 +243,7 @@ impl Worker {
                         pause,
                         plan,
                         turn,
-                        capturer,
+                        sight,
                     );
                 }
             },
@@ -254,7 +254,7 @@ impl Worker {
                 pause,
                 plan,
                 turn,
-                capturer,
+                sight,
             );
         };
         let (lines, read) = match lines {
@@ -273,7 +273,7 @@ impl Worker {
             }
         };
         if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
-            return self.frame_not_shown(batch::INTERRUPTED, pause, plan, turn, capturer);
+            return self.frame_not_shown(batch::INTERRUPTED, pause, plan, turn, sight);
         }
         let blocks = vec![Block::Frame { picture, marks }];
         let is_open = plan == FramePlan::AddStep;
@@ -315,7 +315,7 @@ impl Worker {
             ),
         );
         if !is_shown {
-            return self.frame_not_shown(&outcome.text, pause, plan, turn, capturer);
+            return self.frame_not_shown(&outcome.text, pause, plan, turn, sight);
         }
         let mut result = frame_call_result(&outcome, &spots);
         if let Some(note) = paused_note(pause.paused_at) {
@@ -338,7 +338,7 @@ impl Worker {
         pause: FramePause,
         plan: FramePlan,
         turn: u64,
-        capturer: &mut Option<ScreenCapturer>,
+        sight: &mut Sight,
     ) -> String {
         let is_board_open = plan == FramePlan::AddStep;
         let left = match pause_undo(pause, self.is_interrupted(turn), is_board_open) {
@@ -356,7 +356,7 @@ impl Worker {
             }
             PauseUndo::PlayAgain(at) => {
                 let paused = self.paused_video.borrow_mut().take();
-                let replay = paused.as_ref().map(|paused| self.play_paused_video(paused, turn, capturer));
+                let replay = paused.as_ref().map(|paused| self.play_paused_video(paused, turn, sight));
                 session_log::record(
                     "board",
                     &format!("frame not shown, playing its paused video: {replay:?}"),
@@ -378,12 +378,7 @@ impl Worker {
     /// through the same handling as `explain`'s: an ad is skipped or waited out first and a
     /// playing video is paused (and kept for `close` with `resume_video`), so the frame is of
     /// the video and holds still while it is marked.
-    fn capture_front_frame(
-        &self,
-        plan: FramePlan,
-        turn: u64,
-        capturer: &mut Option<ScreenCapturer>,
-    ) -> FreshFrame {
+    fn capture_front_frame(&self, plan: FramePlan, turn: u64, sight: &mut Sight) -> FreshFrame {
         // Before the earlier pause is taken: nothing here touches the video, so the record
         // stays as it was.
         if self.shared.is_asleep.load(Ordering::SeqCst) || protected_frontmost_app().is_some() {
@@ -395,7 +390,7 @@ impl Worker {
         let earlier_pause = take_earlier_pause(plan, &mut self.paused_video.borrow_mut());
         let held_back = earlier_pause.clone();
         let started = Instant::now();
-        let ready = match self.ready_video(turn, capturer, "board", earlier_pause) {
+        let ready = match self.ready_video(turn, sight, "board", earlier_pause) {
             VideoReady::Ready(ready) => ready,
             VideoReady::AdPlaying => {
                 hand_back_earlier_pause(&mut self.paused_video.borrow_mut(), held_back);
@@ -412,7 +407,7 @@ impl Worker {
             is_pause_kept: ready.is_pause_kept,
         };
         let area = ready.player.player.or_else(|| player_frame_on(&ready.page)).or(ready.page.window_frame);
-        let jpeg = area.and_then(|area| self.capture_area(area, capturer));
+        let jpeg = area.and_then(|area| self.capture_area(area, sight));
         session_log::record(
             "board",
             &format!(

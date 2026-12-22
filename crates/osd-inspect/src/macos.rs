@@ -1,12 +1,22 @@
 //! Reads the frontmost app through the macOS Accessibility interface.
 
 use crate::{Element, Frame, InspectError, Snapshot, WindowChange};
+use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
+use objc2::rc::Retained;
 use objc2_app_kit::{NSScreen, NSWorkspace};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType, CGPoint, CGSize};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGSize,
+};
+use objc2_core_graphics::{
+    CGEventSource, CGEventSourceStateID, CGEventType, CGWindowListCopyWindowInfo, CGWindowListOption,
+    kCGNullWindowID, kCGWindowLayer, kCGWindowOwnerPID,
+};
+use objc2_foundation::{NSNumber, ns_string};
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Seconds to wait for an app to answer one accessibility query. An unresponsive app must not
@@ -42,6 +52,33 @@ pub fn frontmost_app() -> Option<FrontmostApp> {
     })
 }
 
+/// True when an app has an ordinary window on the screen, one that is not in another space.
+pub fn has_window_on_screen(process_id: i32) -> bool {
+    let options = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let Some(windows) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else { return false };
+    // SAFETY: the window server describes each window with a dictionary whose keys are strings.
+    let windows: CFRetained<CFArray<CFDictionary<CFString, CFType>>> =
+        unsafe { CFRetained::cast_unchecked(windows) };
+    // SAFETY: both are constants of the system.
+    let (owner, layer) = unsafe { (kCGWindowOwnerPID, kCGWindowLayer) };
+    let number = |window: &CFDictionary<CFString, CFType>, key| {
+        window.get(key).and_then(|value| value.downcast_ref::<CFNumber>()?.as_i32())
+    };
+    windows
+        .iter()
+        .any(|window| number(&window, owner) == Some(process_id) && number(&window, layer) == Some(0))
+}
+
+/// How long ago the person last used the keyboard, the mouse or the trackpad. What programs do
+/// with them does not count.
+pub fn idle_time() -> Duration {
+    // `kCGAnyInputEventType`, which the bindings leave out.
+    let any_input = CGEventType(u32::MAX);
+    let seconds =
+        CGEventSource::seconds_since_last_event_type(CGEventSourceStateID::HIDSystemState, any_input);
+    Duration::try_from_secs_f64(seconds).unwrap_or_default()
+}
+
 /// The name and bundle identifier of the running app with this process id.
 pub fn running_app(process_id: i32) -> Option<FrontmostApp> {
     let app = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(process_id)?;
@@ -59,6 +96,21 @@ pub fn default_browser_id(address: &str) -> Option<String> {
     let app = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&page)?;
     let bundle = objc2_foundation::NSBundle::bundleWithURL(&app)?;
     bundle.bundleIdentifier().map(|id| id.to_string())
+}
+
+/// The bundle identifier of the app that opens the file at `path`.
+pub fn default_app_id(path: &std::path::Path) -> Option<String> {
+    let file =
+        objc2_foundation::NSURL::fileURLWithPath(&objc2_foundation::NSString::from_str(path.to_str()?));
+    let app = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&file)?;
+    objc2_foundation::NSBundle::bundleWithURL(&app)?.bundleIdentifier().map(|id| id.to_string())
+}
+
+/// True when Finder shows the folder at `path` as one file, as it does an app.
+pub fn is_package(path: &std::path::Path) -> bool {
+    path.to_str().is_none_or(|path| {
+        NSWorkspace::sharedWorkspace().isFilePackageAtPath(&objc2_foundation::NSString::from_str(path))
+    })
 }
 
 /// The bundle identifier of the app at `path`, read from the bundle itself.
@@ -388,6 +440,29 @@ fn open_menu_by(application: &AXUIElement, control: &Frame) -> Option<CFRetained
 /// True when a list opened by `control` is open in the frontmost app.
 pub fn is_menu_open_by(control: &Frame) -> bool {
     frontmost_application().is_ok_and(|(_, application)| open_menu_by(&application, control).is_some())
+}
+
+/// The title of the frontmost app's focused window, unless it has none.
+///
+/// # Errors
+/// Returns an error when Accessibility permission is missing or no app is frontmost.
+pub fn front_window_title() -> Result<Option<String>, InspectError> {
+    let (_, application) = frontmost_application()?;
+    let window =
+        attribute(&application, "AXFocusedWindow").and_then(|value| value.downcast::<AXUIElement>().ok());
+    Ok(window.and_then(|window| text_attribute(&window, "AXTitle")).filter(|title| !title.trim().is_empty()))
+}
+
+/// Where the frontmost app's focused window is on the screen.
+///
+/// # Errors
+/// Returns an error when Accessibility permission is missing or no app or window is in front.
+pub fn front_window_frame() -> Result<Frame, InspectError> {
+    let (_, application) = frontmost_application()?;
+    attribute(&application, "AXFocusedWindow")
+        .and_then(|value| value.downcast::<AXUIElement>().ok())
+        .and_then(|window| frame(&window))
+        .ok_or(InspectError::NoWindow)
 }
 
 /// The document of the frontmost app's focused window (a file, or in a browser the page's
@@ -728,20 +803,57 @@ fn read_element(element: &AXUIElement, depth: usize, budget: &mut Budget) -> Ele
     Element { role: role.strip_prefix("AX").unwrap_or(&role).to_owned(), title, value, frame, children }
 }
 
-/// The part of the main screen that the menu bar and the Dock leave free, in global points
-/// measured from the top left, as Accessibility measures them.
-pub fn usable_area(mtm: MainThreadMarker) -> Option<Frame> {
+/// A display as AppKit describes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Screen {
+    /// What macOS calls the display while it is connected.
+    pub display_id: u32,
+    /// Its name, such as "Built-in Retina Display".
+    pub name: String,
+    /// The part of it that the menu bar and the Dock leave free, in global points measured
+    /// from the top left of the main display, as Accessibility measures them.
+    pub usable: Frame,
+}
+
+/// The displays there are now, asked for from any thread. `None` when the main thread, the only
+/// one that can tell, does not answer `within` this time.
+pub fn screens_from_main_thread(within: Duration) -> Option<Vec<Screen>> {
+    if let Some(mtm) = MainThreadMarker::new() {
+        return Some(screens(mtm));
+    }
+    let (sender, receiver) = mpsc::channel();
+    DispatchQueue::main().exec_async(move || {
+        if let Some(mtm) = MainThreadMarker::new() {
+            // Nobody listens any more once the time is over.
+            let _ = sender.send(screens(mtm));
+        }
+    });
+    receiver.recv_timeout(within).ok()
+}
+
+/// The displays there are now, the main one first.
+pub fn screens(mtm: MainThreadMarker) -> Vec<Screen> {
+    let screens = NSScreen::screens(mtm);
     // The first screen is the one with the menu bar; global coordinates start at its corner.
-    let screen = NSScreen::screens(mtm).firstObject()?;
-    let whole = screen.frame();
-    let visible = screen.visibleFrame();
-    Some(Frame {
-        x: visible.origin.x - whole.origin.x,
-        // AppKit measures from the bottom of the screen.
-        y: whole.size.height - (visible.origin.y - whole.origin.y) - visible.size.height,
-        width: visible.size.width,
-        height: visible.size.height,
-    })
+    let Some(main_height) = screens.firstObject().map(|screen| screen.frame().size.height) else {
+        return Vec::new();
+    };
+    let describe = |screen: Retained<NSScreen>| {
+        let number = screen.deviceDescription().objectForKey(ns_string!("NSScreenNumber"))?;
+        let visible = screen.visibleFrame();
+        Some(Screen {
+            display_id: number.downcast::<NSNumber>().ok()?.unsignedIntValue(),
+            name: screen.localizedName().to_string(),
+            usable: Frame {
+                x: visible.origin.x,
+                // AppKit measures from the bottom of the main screen.
+                y: main_height - visible.origin.y - visible.size.height,
+                width: visible.size.width,
+                height: visible.size.height,
+            },
+        })
+    };
+    screens.iter().filter_map(describe).collect()
 }
 
 /// Changes the focused window of the frontmost app.

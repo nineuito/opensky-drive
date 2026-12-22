@@ -1,6 +1,6 @@
 //! Annotation shapes drawn on the overlay.
 
-use crate::{Color, Point};
+use crate::{Color, MAIN_DISPLAY, Point};
 
 /// How a shape is stroked and filled.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -79,4 +79,19 @@ pub struct Shape {
     pub kind: ShapeKind,
     /// How to draw it.
     pub style: Style,
+}
+
+impl Shape {
+    /// The number of the display it is drawn on.
+    pub fn display(&self) -> u32 {
+        let place = match &self.kind {
+            ShapeKind::Rect { top_left: place, .. }
+            | ShapeKind::Circle { center: place, .. }
+            | ShapeKind::Line { from: place, .. }
+            | ShapeKind::Arc { center: place, .. }
+            | ShapeKind::Label { origin: place, .. } => Some(*place),
+            ShapeKind::Polyline { points } => points.first().copied(),
+        };
+        place.map_or(MAIN_DISPLAY, Point::display)
+    }
 }

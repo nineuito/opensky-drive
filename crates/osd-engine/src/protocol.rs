@@ -27,6 +27,10 @@ pub struct UsageDetails {
     pub text_in: u64,
     /// Of `text_in`, the tokens read from the cache.
     pub cached_text_in: u64,
+    /// Of `text_in`, the tokens put into the cache for a few minutes, where that has a price.
+    pub kept_for_minutes_in: u64,
+    /// Of `text_in`, the tokens put into the cache for an hour, where that has a price.
+    pub kept_for_an_hour_in: u64,
     /// Audio tokens heard.
     pub audio_in: u64,
     /// Of `audio_in`, the tokens read from the cache.
@@ -94,62 +98,7 @@ pub const MAX_OUTPUT_TOKENS: u32 = 2048;
 /// functions.
 pub fn session_update(settings: &SessionSettings) -> Value {
     let format = json!({ "type": "audio/pcm", "rate": SAMPLE_RATE });
-    let mut tools = vec![
-        json!({
-                "type": "function",
-                "name": TOOL_NAME,
-                "description": "Use the mouse and keyboard and draw on the user's screen. \
-                    One command per line; lines run in order as they arrive.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "commands": { "type": "string", "description": "Command lines separated by newlines." },
-                    },
-                    "required": ["commands"],
-                    "additionalProperties": false,
-                },}),
-        task_tool(
-            PLAN_TOOL,
-            "Start a task of more than one step: the goal and the steps in order. Replaces any \
-                    task already running. For a task that repeats, give `until`, and optionally \
-                    `every_seconds` and `rounds`.",
-            json!({
-                "goal": { "type": "string", "description": "What the person asked for, in a few words." },
-                "steps": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "minItems": 1,
-                    "maxItems": crate::task::MAX_STEPS,
-                    "description": "Short steps, in order.",
-                },
-                "until": { "type": "string", "description": "For a repeating task: the condition that ends it." },
-                "every_seconds": { "type": "integer", "minimum": 1, "description": "For a repeating task: the wait between rounds." },
-                "rounds": { "type": "integer", "minimum": 1, "description": "For a repeating task: the most rounds." },
-            }),
-            &["goal", "steps"],
-        ),
-        task_tool(
-            STEP_TOOL,
-            "Record how a step of the task went, after checking the result.",
-            json!({
-                "number": { "type": "integer", "minimum": 1, "description": "The step's number, from 1." },
-                "state": { "type": "string", "enum": ["doing", "done", "failed", "skipped"] },
-                "note": { "type": "string", "description": "Optional: what was found or what went wrong, briefly." },
-            }),
-            &["number", "state"],
-        ),
-        task_tool(
-            FINISH_TOOL,
-            "End the task once its goal is reached, or when it cannot be reached.",
-            json!({
-                "summary": { "type": "string", "description": "The result, in a few words." },
-            }),
-            &["summary"],
-        ),
-    ];
-    tools.extend(settings.tools.iter().map(|tool| {
-        json!({ "type": "function", "name": tool.name, "description": tool.description, "parameters": tool.parameters })
-    }));
+    let tools: Vec<Value> = own_tools().iter().chain(&settings.tools).map(function).collect();
     json!({
         "type": "session.update",
         "session": {
@@ -184,18 +133,85 @@ pub fn session_update(settings: &SessionSettings) -> Value {
     })
 }
 
+/// The tools every session has, whichever model answers: `act` and the three task functions.
+pub fn own_tools() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: TOOL_NAME.to_owned(),
+            description: "Use the mouse and keyboard and draw on the user's screen. \
+                One command per line; lines run in order as they arrive."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "commands": { "type": "string", "description": "Command lines separated by newlines." },
+                },
+                "required": ["commands"],
+                "additionalProperties": false,
+            }),
+        },
+        task_tool(
+            PLAN_TOOL,
+            "Start a task of more than one step: the goal and the steps in order. Replaces any \
+                task already running. For a task that repeats, give `until`, and optionally \
+                `every_seconds` and `rounds`.",
+            json!({
+                "goal": { "type": "string", "description": "What the person asked for, in a few words." },
+                "steps": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "maxItems": crate::task::MAX_STEPS,
+                    "description": "Short steps, in order.",
+                },
+                "until": { "type": "string", "description": "For a repeating task: the condition that ends it." },
+                "every_seconds": { "type": "integer", "minimum": 1, "description": "For a repeating task: the wait between rounds." },
+                "rounds": { "type": "integer", "minimum": 1, "description": "For a repeating task: the most rounds." },
+            }),
+            &["goal", "steps"],
+        ),
+        task_tool(
+            STEP_TOOL,
+            "Record how a step of the task went, after checking the result.",
+            json!({
+                "number": { "type": "integer", "minimum": 1, "description": "The step's number, from 1." },
+                "state": { "type": "string", "enum": ["doing", "done", "failed", "skipped"] },
+                "note": { "type": "string", "description": "Optional: what was found or what went wrong, briefly." },
+            }),
+            &["number", "state"],
+        ),
+        task_tool(
+            FINISH_TOOL,
+            "End the task once its goal is reached, or when it cannot be reached.",
+            json!({
+                "summary": { "type": "string", "description": "The result, in a few words." },
+            }),
+            &["summary"],
+        ),
+    ]
+}
+
 /// The definition of one task function.
-fn task_tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
-    json!({
-        "type": "function",
-        "name": name,
-        "description": description,
-        "parameters": {
+fn task_tool(name: &str, description: &str, properties: Value, required: &[&str]) -> ToolSpec {
+    ToolSpec {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        parameters: json!({
             "type": "object",
             "properties": properties,
             "required": required,
             "additionalProperties": false,
-        },
+        }),
+    }
+}
+
+/// A tool as the service lists it.
+fn function(tool: &ToolSpec) -> Value {
+    json!({
+        "type": "function",
+        "name": tool.name,
+        "description": tool.description,
+        "parameters": tool.parameters,
     })
 }
 
@@ -410,6 +426,7 @@ pub fn parse_server_event(text: &str) -> Option<ServerEvent> {
                         ),
                         text_out: count("/response/usage/output_token_details/text_tokens"),
                         audio_out: count("/response/usage/output_token_details/audio_tokens"),
+                        ..UsageDetails::default()
                     },
                 }),
                 _ => None,
@@ -651,6 +668,7 @@ mod tests {
                 cached_image_in: 0,
                 text_out: 15,
                 audio_out: 25,
+                ..UsageDetails::default()
             }
         );
         let bare = r#"{"type":"response.done","response":{"status":"completed"}}"#;

@@ -7,11 +7,11 @@ use osd_command::WaitCondition;
 use std::time::Duration;
 
 /// How often a picture is taken while waiting.
-pub const PICTURE_POLL: Duration = Duration::from_millis(150);
+pub const PICTURE_POLL: Duration = Duration::from_millis(60);
 /// How often the window text is read while waiting: reading it costs more than a picture.
 pub const TEXT_POLL: Duration = Duration::from_millis(300);
 /// How long the picture must not change, after it moved, for the screen to count as still.
-const STILL_FOR: Duration = Duration::from_millis(450);
+const STILL_FOR: Duration = Duration::from_millis(400);
 /// How long a screen that has not moved at all is watched before it counts as still: a page
 /// asked for a moment ago may not have started to change yet.
 const QUIET_START: Duration = Duration::from_millis(900);
@@ -503,7 +503,7 @@ mod tests {
             let watch = Watch::new(&condition, millis(1000), &[]);
             assert_eq!(watch.need(), Need::Picture);
             assert_eq!(watch.poll(), PICTURE_POLL);
-            assert_eq!(watch.poll(), millis(150));
+            assert_eq!(watch.poll(), millis(60));
         }
         let text = Watch::new(&WaitCondition::Text("x".to_owned()), millis(1000), &[]);
         assert_eq!(text.need(), Need::Text);

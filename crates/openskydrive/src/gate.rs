@@ -48,13 +48,29 @@ pub enum Heard {
 }
 
 /// Sounds people make while listening that carry no meaning.
-const FILLERS: [&str; 17] = [
+const FILLERS: [&str; 31] = [
     "mm", "mmm", "hm", "hmm", "uh", "um", "oh", "ah", "eh", "er", "erm", "huh", "ha", "aha", "wow", "ooh",
-    "whoa",
+    "whoa", "ем", "эм", "ох", "ах", "ух", "ех", "эх", "ой", "ай", "ого", "вау", "ну", "ха", "хех",
 ];
 
 /// Short words of agreement.
-const ACKNOWLEDGEMENTS: [&str; 6] = ["yeah", "yep", "yup", "mhm", "cool", "nice"];
+const ACKNOWLEDGEMENTS: [&str; 15] = [
+    "yeah",
+    "yep",
+    "yup",
+    "mhm",
+    "cool",
+    "nice",
+    "ага",
+    "угу",
+    "круто",
+    "класно",
+    "классно",
+    "клас",
+    "класс",
+    "супер",
+    "прикольно",
+];
 
 /// Sorts a transcript into request, acknowledgement or noise.
 pub fn classify(transcript: &str) -> Heard {
@@ -63,9 +79,8 @@ pub fn classify(transcript: &str) -> Heard {
         .split(|character: char| !character.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .collect();
-    // Sessions are English for now, so text in another script is noise that was "heard"
-    // as a foreign word.
-    let is_request = |word: &&str| word.is_ascii() && !ACKNOWLEDGEMENTS.contains(word) && !is_filler(word);
+    let is_request =
+        |word: &&str| is_in_known_script(word) && !ACKNOWLEDGEMENTS.contains(word) && !is_filler(word);
     if words.iter().any(is_request) {
         return Heard::Request;
     }
@@ -75,10 +90,20 @@ pub fn classify(transcript: &str) -> Heard {
     Heard::Noise
 }
 
+/// True for a word in Latin or Cyrillic letters, or a number. In another script it is noise that
+/// was "heard" as a foreign word.
+fn is_in_known_script(word: &str) -> bool {
+    word.chars().all(|letter| matches!(letter, '0'..='9' | 'a'..='z' | 'ß'..='ɏ' | '\u{400}'..='\u{52f}'))
+}
+
 /// True for a sound people make while listening, however the transcriber spelled it: a
-/// known filler, or a hum written with only the letters m, h and n ("mmn", "hmn").
+/// known filler, a hum written with only the letters m, h and n ("mmn", "хм"), or one drawn-out
+/// vowel ("еее").
 fn is_filler(word: &str) -> bool {
-    FILLERS.contains(&word) || word.chars().all(|letter| matches!(letter, 'm' | 'h' | 'n'))
+    let is_hum = |letter| matches!(letter, 'm' | 'h' | 'n' | 'м' | 'х' | 'г' | 'н');
+    let first = word.chars().next().unwrap_or_default();
+    let is_drawn_out = "аеиіоуыэ".contains(first) && word.chars().all(|letter| letter == first);
+    FILLERS.contains(&word) || word.chars().all(is_hum) || is_drawn_out
 }
 
 /// The state of one conversation's microphone gate.
@@ -191,6 +216,8 @@ mod tests {
     fn noise_and_fillers_are_noise() {
         for transcript in
             ["", "   ", ".", "Mm.", "Hmm...", "uh, um", "Oh!", "음.", "어?", "Wow", "MMN", "Hmn"]
+                .into_iter()
+                .chain(["Мм.", "Хм...", "Гм", "Ем, ну", "Ееее", "О!", "Эээ", "Ого!", "А"])
         {
             assert_eq!(classify(transcript), Heard::Noise, "{transcript:?}");
         }
@@ -198,14 +225,18 @@ mod tests {
 
     #[test]
     fn words_of_agreement_are_acknowledgements() {
-        for transcript in ["Yeah.", "yep", "Mhm.", "Oh, nice", "cool, cool"] {
+        for transcript in ["Yeah.", "yep", "Mhm.", "Oh, nice", "cool, cool", "Угу.", "О, круто", "ага, ага"]
+        {
             assert_eq!(classify(transcript), Heard::Acknowledgement, "{transcript:?}");
         }
     }
 
     #[test]
     fn everything_else_is_a_request() {
-        for transcript in ["Stop.", "No", "wait", "Okay, open Safari", "Yes", "Yeah, do it", "3", "Rock"] {
+        for transcript in ["Stop.", "No", "wait", "Okay, open Safari", "Yes", "Yeah, do it", "3", "Rock"]
+            .into_iter()
+            .chain(["Ні", "Так.", "Ага, відкрий", "Подожди", "Ну відкрий сафарі", "Możesz", "Є"])
+        {
             assert_eq!(classify(transcript), Heard::Request, "{transcript:?}");
         }
     }

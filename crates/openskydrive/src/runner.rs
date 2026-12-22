@@ -1,13 +1,15 @@
 //! The `run` subcommand: executes commands read from standard input.
 
 use crate::RunOptions;
+use crate::displays::Displays;
 use anyhow::Context;
 use core_graphics::display::CGDisplay;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-use osd_command::{Command, MoveTarget, WindowAction, parse_line};
+use osd_command::{Command, MAIN_DISPLAY, MoveTarget, WindowAction, parse_line_on};
 use osd_input::macos::{CgSink, main_display_geometry};
-use osd_input::{Executor, ExecutorConfig, InputError, PictureGeometry, ScreenPoint};
+use osd_input::{DesktopGeometry, Executor, ExecutorConfig, InputError, PictureGeometry, ScreenPoint};
+use osd_inspect::PictureBox;
 use osd_overlay::OverlayHandle;
 use std::io::BufRead;
 use std::path::PathBuf;
@@ -32,26 +34,30 @@ pub(crate) type SharedExecutor = Arc<Mutex<Executor<CgSink>>>;
 /// requested without Accessibility permission.
 pub fn run(options: RunOptions) -> anyhow::Result<()> {
     let mtm = MainThreadMarker::new().context("the overlay must be started on the main thread")?;
-    remember_usable_area(mtm);
-    let geometry = picture_geometry(options.picture_width);
+    let displays = Displays::now(
+        |width, height| geometry_size(width, height, options.picture_width),
+        &osd_inspect::macos::screens(mtm),
+    )
+    .context("there is no display to work on")?;
     let executor = if options.no_input {
         None
     } else {
         let sink = CgSink::new().context("cannot post input; run `openskydrive doctor`")?;
-        Some(Arc::new(Mutex::new(Executor::new(sink, geometry, ExecutorConfig::default()))))
+        Some(Arc::new(Mutex::new(Executor::new(sink, displays.geometry(), ExecutorConfig::default()))))
     };
     release_input_on_interrupt(executor.clone())?;
 
     let app = NSApplication::sharedApplication(mtm);
     // An accessory app shows windows but has no Dock icon and never takes focus.
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let overlay = osd_overlay::install(mtm, geometry.points_per_pixel)
+    let overlay = osd_overlay::install(mtm, displays.geometry().main().picture.points_per_pixel)
         .context("there is no screen to draw the overlay on")?;
+    overlay.set_displays(displays.areas());
 
     let linger = Duration::from_secs_f64(options.linger.min(3600.0));
     let snapshot = options.snapshot;
     std::thread::spawn(move || {
-        let worker = Worker { geometry, executor, overlay };
+        let worker = Worker { displays, executor, overlay };
         let succeeded = worker.run_stdin();
         write_snapshot(&overlay, snapshot);
         std::thread::sleep(linger);
@@ -75,8 +81,10 @@ pub(crate) fn release_input_on_interrupt(executor: Option<SharedExecutor>) -> an
                 tracing::error!(%error, "could not release held input");
             }
         }
-        // Added MCP servers run in their own process groups: the signal does not reach them.
+        // Added MCP servers run in their own process groups: the signal does not reach them. Nor
+        // does it close the way in from the phone.
         osd_mcp::kill_all();
+        osd_remote::close_tunnels();
         std::process::exit(INTERRUPTED_EXIT_CODE);
     })
     .context("could not install the interrupt handler")
@@ -114,37 +122,39 @@ fn geometry_size(display_width: f64, display_height: f64, picture_width: Option<
 
 /// How long an opened app may take to come to the front.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
-/// Time for the app's window to appear once it is in front.
-const OPEN_SETTLE: Duration = Duration::from_millis(400);
+/// How long an app may take to show a window once it is in front; some have none to show.
+const WINDOW_TIMEOUT: Duration = Duration::from_millis(400);
+/// Time between two checks whether an opened app is in front, or has its window up.
+const OPEN_POLL: Duration = Duration::from_millis(20);
 
-/// The part of the screen windows may fill, read once at start: the screen can only be asked
-/// on the main thread, and commands run on another.
-static USABLE_AREA: std::sync::OnceLock<Option<osd_inspect::Frame>> = std::sync::OnceLock::new();
-
-/// Reads the usable part of the screen for later `window` commands. Call it on the main
-/// thread before any command runs.
-pub fn remember_usable_area(mtm: MainThreadMarker) {
-    let _ = USABLE_AREA.set(osd_inspect::macos::usable_area(mtm));
-}
-
-/// Carries out `window ACTION` on the frontmost window and says what happened.
+/// Carries out `window ACTION` on the frontmost window, on the one of `displays` it is on, and
+/// says what happened.
 ///
 /// # Errors
 /// Returns a message for the model when the window could not be changed.
-pub fn arrange_window(action: WindowAction) -> Result<String, String> {
-    use osd_inspect::{Placement, WindowChange, placed};
-    let place = |placement| {
-        let area = USABLE_AREA.get().copied().flatten().ok_or("the screen's size is not known")?;
-        Ok::<_, String>(WindowChange::Place(placed(area, placement)))
-    };
+pub fn arrange_window(action: WindowAction, displays: &Displays) -> Result<String, String> {
+    use osd_inspect::{Placement, WindowChange, carried, placed};
+    let place = |placement| WindowChange::Place(placed(displays.with_front_window().usable(), placement));
     let (change, done) = match action {
-        WindowAction::Left => (place(Placement::LeftHalf)?, "The window fills the left half of the screen."),
+        WindowAction::Left => (place(Placement::LeftHalf), "The window fills the left half of the screen."),
         WindowAction::Right => {
-            (place(Placement::RightHalf)?, "The window fills the right half of the screen.")
+            (place(Placement::RightHalf), "The window fills the right half of the screen.")
         }
-        WindowAction::Maximize => (place(Placement::Full)?, "The window fills the screen."),
+        WindowAction::Maximize => (place(Placement::Full), "The window fills the screen."),
         WindowAction::Minimize => (WindowChange::Minimize, "The window is in the Dock."),
         WindowAction::Close => (WindowChange::Close, "The window is closed."),
+        WindowAction::ToDisplay(number) => {
+            let to = displays.get(number)?;
+            let window = osd_inspect::macos::front_window_frame().map_err(|error| error.to_string())?;
+            let from = displays.holding(window);
+            if from == to {
+                return Ok(format!("The window is on display {number} already."));
+            }
+            let frame = carried(window, from.usable(), to.usable());
+            osd_inspect::macos::change_frontmost_window(WindowChange::Place(frame))
+                .map_err(|error| error.to_string())?;
+            return Ok(format!("The window is on display {number} now."));
+        }
     };
     osd_inspect::macos::change_frontmost_window(change).map_err(|error| error.to_string())?;
     Ok(done.to_owned())
@@ -183,7 +193,7 @@ pub fn open_app(name: &str) -> Result<String, String> {
     loop {
         let now = osd_inspect::macos::frontmost_app();
         if crate::batch::is_app_in_front(&wanted, now.as_ref().and_then(|app| app.bundle_id.as_deref())) {
-            std::thread::sleep(OPEN_SETTLE);
+            wait_for_window();
             return Ok(now.map_or_else(|| name.to_owned(), |app| app.name));
         }
         if std::time::Instant::now() >= deadline {
@@ -193,49 +203,89 @@ pub fn open_app(name: &str) -> Result<String, String> {
                  Wait, then check a new picture before typing, because it may come forward at any moment"
             ));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(OPEN_POLL);
     }
 }
 
-/// Opens `address` (already checked to be an http or https address) in the default browser.
-/// The open tool returns before the browser comes forward, so this waits up to
-/// [`ADDRESS_FRONT_WAIT`] for the page to be in front (see [`crate::batch::is_page_in_front`]),
-/// checking `should_stop` as it goes. Returns the name of the app then in front.
+/// Waits until the app in front shows a window, for at most [`WINDOW_TIMEOUT`].
+fn wait_for_window() {
+    let deadline = std::time::Instant::now() + WINDOW_TIMEOUT;
+    let has_window = || {
+        osd_inspect::macos::frontmost_app()
+            .is_some_and(|app| osd_inspect::macos::has_window_on_screen(app.process_id))
+    };
+    while !has_window() && std::time::Instant::now() < deadline {
+        std::thread::sleep(OPEN_POLL);
+    }
+}
+
+/// Opens `address` (already checked to be an http or https address) in the default browser and
+/// waits for it as [`open_in_usual_app`] does. Returns the name of the app then in front.
+///
+/// # Errors
+/// As [`open_in_usual_app`].
+pub fn open_address(address: &str, should_stop: impl Fn() -> Result<(), String>) -> Result<String, String> {
+    let browser = osd_inspect::macos::default_browser_id(address);
+    open_in_usual_app(address.as_ref(), browser, "web page", should_stop)
+}
+
+/// Opens the document or folder at `path` in its usual app and waits for it as
+/// [`open_in_usual_app`] does. Returns the name of the app then in front.
+///
+/// # Errors
+/// As [`open_in_usual_app`], and when there is no such file or it is of a kind that would do
+/// more than show.
+pub fn open_path(path: &str, should_stop: impl Fn() -> Result<(), String>) -> Result<String, String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let file = crate::documents::openable(path, home.as_deref(), osd_inspect::macos::is_package)?;
+    let app = osd_inspect::macos::default_app_id(&file);
+    let thing = if file.is_dir() { "folder" } else { "file" };
+    open_in_usual_app(file.as_os_str(), app, thing, should_stop)
+}
+
+/// Hands `target` to the system's open tool. The tool returns before the app (`app` is the
+/// usual one) comes forward, so this waits up to [`ADDRESS_FRONT_WAIT`] for it to be in front
+/// (see [`crate::batch::is_page_in_front`]), checking `should_stop` as it goes. `thing` is what
+/// the model is told was opened.
 ///
 /// # Errors
 /// Returns a description when the system's open tool fails, when nothing came forward in
-/// time, or `should_stop`'s reason; after the page was opened, each says so.
-pub fn open_address(address: &str, should_stop: impl Fn() -> Result<(), String>) -> Result<String, String> {
+/// time, or `should_stop`'s reason; after `target` was opened, each says so.
+fn open_in_usual_app(
+    target: &std::ffi::OsStr,
+    app: Option<String>,
+    thing: &str,
+    should_stop: impl Fn() -> Result<(), String>,
+) -> Result<String, String> {
     should_stop()?;
     let before = osd_inspect::macos::frontmost_app().and_then(|app| app.bundle_id);
-    let browser = osd_inspect::macos::default_browser_id(address);
-    // No shell: the address is one argument, and it starts with http, so it is never read
-    // as an option.
+    // No shell: the target is one argument, and it starts with http or a slash, so it is never
+    // read as an option.
     let status = std::process::Command::new("/usr/bin/open")
-        .arg(address)
+        .arg(target)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .map_err(|error| format!("could not run the system's open tool: {error}"))?;
     if !status.success() {
-        return Err("the web page could not be opened".to_owned());
+        return Err(format!("the {thing} could not be opened"));
     }
     let deadline = std::time::Instant::now() + ADDRESS_FRONT_WAIT;
     loop {
-        should_stop().map_err(|reason| format!("{reason}; the web page was already opened"))?;
+        should_stop().map_err(|reason| format!("{reason}; the {thing} was already opened"))?;
         let now = osd_inspect::macos::frontmost_app();
         let front = now.as_ref().and_then(|app| app.bundle_id.as_deref());
         let name = now.as_ref().map_or_else(|| "unknown".to_owned(), |app| app.name.clone());
-        if crate::batch::is_page_in_front(browser.as_deref(), before.as_deref(), front) {
+        if crate::batch::is_page_in_front(app.as_deref(), before.as_deref(), front) {
             return Ok(name);
         }
         if std::time::Instant::now() >= deadline {
             return Err(format!(
-                "the web page was opened, but the browser is not in front yet (it may still be starting); the frontmost app is {name}. Check a new picture before clicking or typing"
+                "the {thing} was opened, but its app is not in front yet (it may still be starting); the frontmost app is {name}. Check a new picture before clicking or typing"
             ));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(OPEN_POLL);
     }
 }
 
@@ -259,11 +309,11 @@ pub fn refuse_protected_app() -> Result<(), InputError> {
 /// Where on screen `command` would touch with the pointer, as things stand in `executor`.
 ///
 /// # Errors
-/// Returns an error when the pointer cannot be read or a position is outside the picture.
+/// Returns an error when the pointer cannot be read or a position is outside its picture.
 pub fn touched_places<S: osd_input::EventSink>(
     executor: &mut Executor<S>,
     command: &Command,
-    geometry: PictureGeometry,
+    geometry: &DesktopGeometry,
 ) -> Result<Vec<ScreenPoint>, InputError> {
     let pointer = executor.pointer_on_screen()?;
     crate::batch::pointer_places(command, executor.is_button_held(), pointer, geometry)
@@ -278,7 +328,7 @@ pub fn touched_places<S: osd_input::EventSink>(
 pub fn risk_of<S: osd_input::EventSink>(
     executor: &mut Executor<S>,
     command: &Command,
-    geometry: PictureGeometry,
+    geometry: &DesktopGeometry,
 ) -> Result<Option<(crate::risk::Risk, Option<String>)>, InputError> {
     use crate::risk::Risk;
     use crate::risk::{is_activating_key, risk_in_keys, risk_in_label};
@@ -411,7 +461,7 @@ pub fn shown_text() -> anyhow::Result<String> {
 /// # Errors
 /// Returns an error when the frontmost app is protected, Accessibility permission is missing,
 /// or no app is frontmost.
-pub fn inspect_text(geometry: PictureGeometry) -> anyhow::Result<String> {
+pub fn inspect_text(geometry: &DesktopGeometry) -> anyhow::Result<String> {
     refuse_protected_app()?;
     let snapshot = osd_inspect::macos::snapshot_frontmost()?;
     // The frontmost app can change between the check above and the read, so what was actually
@@ -426,7 +476,7 @@ pub fn inspect_text(geometry: PictureGeometry) -> anyhow::Result<String> {
 ///
 /// # Errors
 /// As [`inspect_text`].
-pub fn read_text(geometry: PictureGeometry) -> anyhow::Result<String> {
+pub fn read_text(geometry: &DesktopGeometry) -> anyhow::Result<String> {
     Ok(reading(geometry)?.0.text)
 }
 
@@ -435,7 +485,7 @@ pub fn read_text(geometry: PictureGeometry) -> anyhow::Result<String> {
 ///
 /// # Errors
 /// Fails when a protected app is in front or the window cannot be read.
-pub fn reading(geometry: PictureGeometry) -> anyhow::Result<(osd_inspect::read::Reading, ReadFrom)> {
+pub fn reading(geometry: &DesktopGeometry) -> anyhow::Result<(osd_inspect::read::Reading, ReadFrom)> {
     refuse_protected_app()?;
     let snapshot = osd_inspect::macos::snapshot_frontmost()?;
     if crate::batch::is_protected_app(snapshot.bundle_id.as_deref()) {
@@ -479,44 +529,63 @@ impl ReadFrom {
 }
 
 /// The middle of a box on the screen in picture pixels, with the box first cut to the
-/// picture, as `read` shows it in `at X,Y`. `None` when it lies outside the picture.
-pub fn picture_middle(geometry: PictureGeometry, frame: osd_inspect::Frame) -> Option<osd_command::Point> {
-    let [left, top, right, bottom] = picture_box(geometry)(frame)?;
-    Some(osd_command::Point::new(((left + right) / 2) as f64, ((top + bottom) / 2) as f64))
+/// picture, as `read` shows it in `at X,Y`. `None` when it lies outside every picture.
+pub fn picture_middle(geometry: &DesktopGeometry, frame: osd_inspect::Frame) -> Option<osd_command::Point> {
+    let shown = picture_box(geometry)(frame)?;
+    let (x, y) = shown.middle();
+    Some(osd_command::Point::on_display(shown.display, x as f64, y as f64))
 }
 
-/// Turns a box on the screen into picture pixels (left, top, right, bottom), or `None` when
-/// it lies outside the picture.
-fn picture_box(geometry: PictureGeometry) -> impl Fn(osd_inspect::Frame) -> Option<[i64; 4]> {
+/// Turns a box on the screen into its place in the picture of the display that shows the most
+/// of it, or `None` when it lies outside every picture.
+fn picture_box(geometry: &DesktopGeometry) -> impl Fn(osd_inspect::Frame) -> Option<PictureBox> + '_ {
     move |frame: osd_inspect::Frame| {
-        let top_left = geometry.to_picture(ScreenPoint { x: frame.x, y: frame.y });
-        let bottom_right =
-            geometry.to_picture(ScreenPoint { x: frame.x + frame.width, y: frame.y + frame.height });
-        let is_inside = bottom_right.x > 0.0
-            && bottom_right.y > 0.0
-            && top_left.x < geometry.width
-            && top_left.y < geometry.height;
-        // Clipped to the picture, so the middle of a box that runs off the screen is still a
-        // point on it.
-        is_inside.then(|| {
-            [
-                top_left.x.max(0.0),
-                top_left.y.max(0.0),
-                bottom_right.x.min(geometry.width),
-                bottom_right.y.min(geometry.height),
-            ]
-            .map(|value| value.round() as i64)
-        })
+        std::iter::once(geometry.main())
+            .chain(geometry.others())
+            .filter_map(|display| {
+                let (edges, area) = clipped(&display.picture, frame)?;
+                Some((PictureBox { display: display.number, edges }, area))
+            })
+            .reduce(|most, next| if next.1 > most.1 { next } else { most })
+            .map(|(shown, _)| shown)
     }
 }
 
-/// Geometry for the `inspect` subcommand and other one-off uses.
+/// The part of a box on the screen that `picture` shows, in its pixels (left, top, right,
+/// bottom), and how large it is. `None` when none of it shows.
+fn clipped(picture: &PictureGeometry, frame: osd_inspect::Frame) -> Option<([i64; 4], f64)> {
+    let top_left = picture.to_picture(ScreenPoint { x: frame.x, y: frame.y });
+    let bottom_right =
+        picture.to_picture(ScreenPoint { x: frame.x + frame.width, y: frame.y + frame.height });
+    let is_inside = bottom_right.x > 0.0
+        && bottom_right.y > 0.0
+        && top_left.x < picture.width
+        && top_left.y < picture.height;
+    // Clipped to the picture, so the middle of a box that runs off the screen is still a
+    // point on it.
+    is_inside.then(|| {
+        let (left, top) = (top_left.x.max(0.0), top_left.y.max(0.0));
+        let (right, bottom) = (bottom_right.x.min(picture.width), bottom_right.y.min(picture.height));
+        ([left, top, right, bottom].map(|value| value.round() as i64), (right - left) * (bottom - top))
+    })
+}
+
+/// Geometry of the main display for one-off uses.
 pub fn default_geometry(picture_width: Option<f64>) -> PictureGeometry {
     picture_geometry(picture_width)
 }
 
+/// Geometry of all displays with one picture pixel for each point, for the `inspect` subcommand.
+///
+/// # Errors
+/// Fails when there is no display.
+pub fn desktop_geometry() -> anyhow::Result<DesktopGeometry> {
+    let displays = Displays::now(|width, height| geometry_size(width, height, None), &[]);
+    Ok(displays.context("there is no display")?.geometry())
+}
+
 struct Worker {
-    geometry: PictureGeometry,
+    displays: Displays,
     executor: Option<SharedExecutor>,
     overlay: OverlayHandle,
 }
@@ -547,9 +616,9 @@ impl Worker {
             return run_window_read(
                 || {
                     if matches!(command, Command::Read) {
-                        read_text(self.geometry)
+                        read_text(&self.displays.geometry())
                     } else {
-                        inspect_text(self.geometry)
+                        inspect_text(&self.displays.geometry())
                     }
                 },
                 &mut std::io::stdout().lock(),
@@ -559,7 +628,15 @@ impl Worker {
             if self.executor.is_some() {
                 let app = open_address(address, || Ok(())).map_err(InputError::Other)?;
                 tracing::info!(app, "opened a web page");
-                std::thread::sleep(OPEN_SETTLE);
+                wait_for_window();
+            }
+            return Ok(());
+        }
+        if let Command::OpenPath(path) = command {
+            if self.executor.is_some() {
+                let app = open_path(path, || Ok(())).map_err(InputError::Other)?;
+                tracing::info!(app, "opened a file or a folder");
+                wait_for_window();
             }
             return Ok(());
         }
@@ -573,7 +650,7 @@ impl Worker {
         if let Command::Window(action) = command {
             if self.executor.is_some() {
                 refuse_protected_app()?;
-                let note = arrange_window(*action).map_err(InputError::Other)?;
+                let note = arrange_window(*action, &self.displays).map_err(InputError::Other)?;
                 tracing::info!(note, "window");
             }
             return Ok(());
@@ -602,11 +679,12 @@ impl Worker {
             return Ok(());
         };
         refuse_protected_app()?;
+        let geometry = self.displays.geometry();
         let mut executor = lock(executor);
         // Before anything is read from the window there.
-        refuse_protected_window(&touched_places(&mut executor, command, self.geometry)?)?;
+        refuse_protected_window(&touched_places(&mut executor, command, &geometry)?)?;
         // `run` has no one to ask: a risky step is refused, never taken unasked.
-        if let Some((risk, _)) = risk_of(&mut executor, command, self.geometry)? {
+        if let Some((risk, _)) = risk_of(&mut executor, command, &geometry)? {
             return Err(InputError::Other(format!(
                 "this step would {}, which needs the person's approval; only a live session can ask for it",
                 risk.describe()
@@ -620,7 +698,7 @@ impl Worker {
                     std::thread::sleep(osd_input::KEY_GAP);
                     refuse_protected_app()?;
                     // Each press is checked where the focus is by then, as in a live session.
-                    if let Some((risk, _)) = risk_of(&mut executor, press, self.geometry)? {
+                    if let Some((risk, _)) = risk_of(&mut executor, press, &geometry)? {
                         return Err(InputError::Other(format!(
                             "this step would {}, which needs the person's approval; only a live session can ask for it",
                             risk.describe()
@@ -689,6 +767,7 @@ where
     F: FnMut(&Command) -> Result<(), InputError>,
 {
     let mut grids = osd_command::grid::Grids::default();
+    let mut display = MAIN_DISPLAY;
     for line in reader.lines() {
         let line = match line {
             Ok(line) => line,
@@ -700,15 +779,19 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        let line = match grids.resolve(&line) {
+        let line = match grids.resolve_on(&line, display) {
             Ok(line) => line,
             Err(error) => {
                 tracing::error!(%error, "stopped: invalid cell");
                 return false;
             }
         };
-        let command = match parse_line(&line) {
+        let command = match parse_line_on(&line, display) {
             Ok(Command::Stop) => return true,
+            Ok(Command::OnDisplay(number)) => {
+                display = number;
+                continue;
+            }
             Ok(Command::Grid { name, grid }) => {
                 if let Err(error) = grids.set(&name, grid) {
                     tracing::error!(%error, "stopped: grid not set");
@@ -738,17 +821,27 @@ mod tests {
 
     #[test]
     fn a_box_that_runs_off_the_screen_is_clipped_to_the_picture() {
-        let geometry = PictureGeometry {
+        let geometry = DesktopGeometry::from(PictureGeometry {
             display_origin: ScreenPoint { x: 0.0, y: 0.0 },
             points_per_pixel: 1.0,
             width: 1000.0,
             height: 600.0,
-        };
-        let to_picture = picture_box(geometry);
+        });
+        let to_picture = picture_box(&geometry);
         let tall = osd_inspect::Frame { x: -50.0, y: 400.0, width: 200.0, height: 1000.0 };
-        assert_eq!(to_picture(tall), Some([0, 400, 150, 600]));
+        assert_eq!(to_picture(tall), Some(PictureBox { display: 1, edges: [0, 400, 150, 600] }));
         let below = osd_inspect::Frame { x: 10.0, y: 700.0, width: 20.0, height: 20.0 };
         assert_eq!(to_picture(below), None);
+    }
+
+    #[test]
+    fn a_box_across_two_displays_is_where_most_of_it_shows() {
+        let geometry = crate::displays::tests::mac_and_ipad().geometry();
+        let across = |x: f64| osd_inspect::Frame { x, y: 100.0, width: 200.0, height: 40.0 };
+        let shown_on = |frame| picture_box(&geometry)(frame).map(|shown| shown.display);
+        assert_eq!((shown_on(across(1300.0)), shown_on(across(1400.0))), (Some(1), Some(2)));
+        let middle = picture_middle(&geometry, osd_inspect::Frame { x: 2027.0, ..across(0.0) });
+        assert_eq!(middle.map(|point| point.to_string()).as_deref(), Some("572,104 on display 2"));
     }
 
     #[derive(Clone, Default)]

@@ -7,14 +7,21 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anthropic = { version = "0.4.0", default-features = false, features = ["http2", "rustls"] }
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23.1"
 futures-util = "0.3.34"
+osd-command = { path = "../osd-command" }
+osd-speech = { path = "../osd-speech" }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "sync", "macros", "time", "net"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1.45"
 ureq = { version = "3.6.0", features = ["json"] }
+url = "2.5.9"
 
 [lints]
 workspace = true
@@ -26,4 +33,4 @@ path = "examples/model_eval/main.rs"
 test = true
 
 [dev-dependencies]
-osd-command = { path = "../osd-command" }
+anthropic = { version = "0.4.0", default-features = false, features = ["test-util"] }

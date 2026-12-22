@@ -6,7 +6,8 @@
 //! is listed; what lies outside is counted. Containers without text are left out, and text
 //! that only repeats a control's own name is not listed twice.
 
-use crate::{Element, Frame, Snapshot};
+use crate::{Element, Frame, PictureBox, Snapshot, display_of_window, unless_expected};
+use osd_command::MAIN_DISPLAY;
 use std::fmt::Write;
 
 /// The most characters a reading takes, so it stays cheap to send.
@@ -174,23 +175,26 @@ fn kind_of(role: &str) -> Option<(&'static str, bool)> {
     })
 }
 
-/// Reads `snapshot`. `to_picture` gives an element's box in picture pixels
-/// (left, top, right, bottom), or `None` when it is outside the picture.
-pub fn read(snapshot: &Snapshot, to_picture: impl Fn(Frame) -> Option<[i64; 4]>) -> Reading {
+/// Reads `snapshot`. `to_picture` gives an element's box in the pictures, or `None` when it is
+/// outside all of them. The first line names the display the window is on when it is not the
+/// main one.
+pub fn read(snapshot: &Snapshot, to_picture: impl Fn(Frame) -> Option<PictureBox>) -> Reading {
+    let display = display_of_window(snapshot, &to_picture);
     let mut reader = Reader {
         to_picture: &to_picture,
+        display,
         lines: Vec::new(),
         refs: Vec::new(),
         numbered: 0,
         off_screen: 0,
         last_text: None,
     };
-    // A window on another display is not in the picture at all: say so, rather than
-    // suggesting a scroll that would never bring it into view.
+    // A window that is not in the pictures at all: say so, rather than suggesting a scroll that
+    // would never bring it into view.
     if snapshot.root.frame.is_some_and(|frame| to_picture(frame).is_none()) {
         return Reading {
             text: format!(
-                "{}\nThe front window is not on the screen in the picture (it may be on another display).\n",
+                "{}\nThe front window is not on the screen in the pictures.\n",
                 shorten(&snapshot.app_name)
             ),
             refs: Vec::new(),
@@ -200,9 +204,10 @@ pub fn read(snapshot: &Snapshot, to_picture: impl Fn(Frame) -> Option<[i64; 4]>)
     let window = snapshot.root.title.as_deref().map(str::trim).filter(|title| !title.is_empty());
     // Shortened like any name: a web page sets its own title, and it must not crowd out
     // the page or pass for something else.
+    let place = unless_expected(display, MAIN_DISPLAY);
     let mut text = match window {
-        Some(title) => format!("{}, window \"{}\"\n", shorten(&snapshot.app_name), shorten(title)),
-        None => format!("{}\n", shorten(&snapshot.app_name)),
+        Some(title) => format!("{}, window \"{}\"{place}\n", shorten(&snapshot.app_name), shorten(title)),
+        None => format!("{}{place}\n", shorten(&snapshot.app_name)),
     };
     let mut shown = 0;
     let mut kept_numbers = 0;
@@ -240,8 +245,10 @@ pub fn read(snapshot: &Snapshot, to_picture: impl Fn(Frame) -> Option<[i64; 4]>)
     Reading { text, refs: reader.refs }
 }
 
-struct Reader<'a, F: Fn(Frame) -> Option<[i64; 4]>> {
+struct Reader<'a, F: Fn(Frame) -> Option<PictureBox>> {
     to_picture: &'a F,
+    /// The display the window is on.
+    display: u32,
     /// Each line, with the number of controls listed up to and including it.
     lines: Vec<(String, usize)>,
     refs: Vec<Ref>,
@@ -252,7 +259,7 @@ struct Reader<'a, F: Fn(Frame) -> Option<[i64; 4]>> {
     off_screen: usize,
 }
 
-impl<F: Fn(Frame) -> Option<[i64; 4]>> Reader<'_, F> {
+impl<F: Fn(Frame) -> Option<PictureBox>> Reader<'_, F> {
     /// Lists `element` and what is inside it. `named` is the name of the control it sits
     /// in, whose repeats are skipped.
     /// `clip` is the visible part of the nearest window, web page or scrolled area around it,
@@ -342,10 +349,11 @@ impl<F: Fn(Frame) -> Option<[i64; 4]>> Reader<'_, F> {
                 };
                 let _ = write!(line, " = {shown}");
             }
-            if let Some((_, Some([left, top, right, bottom]))) = box_in_picture
+            if let Some((_, Some(shown))) = box_in_picture
                 && is_control
             {
-                let _ = write!(line, " at {},{}", (left + right) / 2, (top + bottom) / 2);
+                let (x, y) = shown.middle();
+                let _ = write!(line, " at {x},{y}{}", unless_expected(shown.display, self.display));
             }
             if !is_control {
                 self.last_text = title.or(value).map(shorten);
@@ -437,11 +445,29 @@ mod tests {
     }
 
     /// Boxes below y = 1000 are outside the picture; the picture is the screen halved.
-    fn half(frame: Frame) -> Option<[i64; 4]> {
+    fn half(frame: Frame) -> Option<PictureBox> {
         (frame.y < 1000.0).then(|| {
-            [frame.x, frame.y, frame.x + frame.width, frame.y + frame.height]
-                .map(|value| (value / 2.0) as i64)
+            let edges = [frame.x, frame.y, frame.x + frame.width, frame.y + frame.height]
+                .map(|value| (value / 2.0) as i64);
+            PictureBox { display: 1, edges }
         })
+    }
+
+    #[test]
+    fn a_window_on_another_display_says_so_once_and_a_control_elsewhere_too() {
+        let links =
+            vec![element("Link", Some("Near"), None, 10.0), element("Link", Some("Far"), None, 900.0)];
+        let reading = read(&page(links), |frame| {
+            half(frame).map(|shown| PictureBox { display: if frame.y > 800.0 { 1 } else { 3 }, ..shown })
+        });
+        let lines: Vec<&str> = reading.text.lines().collect();
+        assert!(lines[0].ends_with(" on display 3"), "{}", reading.text);
+        assert!(
+            lines[1].starts_with("#1 link \"Near\" at ") && !lines[1].contains("display"),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[2].ends_with(" on display 1"), "{}", lines[2]);
     }
 
     fn page(children: Vec<Element>) -> Snapshot {
@@ -824,10 +850,12 @@ mod tests {
 
     #[test]
     fn an_element_partly_on_screen_counts_as_on_screen() {
-        let clipped = |frame: Frame| -> Option<[i64; 4]> {
+        let clipped = |frame: Frame| {
             (frame.y < 1000.0 && frame.y + frame.height > 0.0).then(|| {
                 let bottom = (frame.y + frame.height).min(1000.0);
-                [frame.x as i64, frame.y.max(0.0) as i64, (frame.x + frame.width) as i64, bottom as i64]
+                let edges =
+                    [frame.x as i64, frame.y.max(0.0) as i64, (frame.x + frame.width) as i64, bottom as i64];
+                PictureBox { display: 1, edges }
             })
         };
         let reading = read(
@@ -877,7 +905,7 @@ mod tests {
                 element("PopUpButton", Some("Size"), Some("Large"), 50.0),
                 element("SecureTextField", Some("Password"), Some("hunter2"), 90.0),
             ]),
-            |frame: Frame| Some([0, frame.y as i64, 100, frame.y as i64 + 20]),
+            half,
         );
         let refs = &reading.refs;
         assert_eq!(refs.len(), 3, "{refs:?}");

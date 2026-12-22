@@ -1,5 +1,8 @@
-//! The `doctor` subcommand: reports permission status.
+//! The `doctor` subcommand: reports the permissions, who answers and what is missing for it.
 
+use crate::accounts::Accounts;
+use crate::brains;
+use objc2_foundation::{NSBundle, ns_string};
 use osd_input::macos::{can_post_events, is_accessibility_trusted, request_input_permission};
 use std::io::Write;
 
@@ -38,20 +41,35 @@ pub fn microphone_access() -> MicrophoneAccess {
     }
 }
 
-/// Prints which permissions are granted. With `should_request`, first asks macOS to show its
-/// prompts for the missing ones, which also adds this app to the lists in System Settings.
+/// What System Settings calls the list of apps that may control this Mac. The name changes between
+/// versions of macOS (27.2 says "Device Control and Data Access"), so its own words are looked up.
+pub fn accessibility_list_name() -> String {
+    let name = ns_string!("Accessibility");
+    let settings = NSBundle::bundleWithPath(ns_string!(
+        "/System/Library/ExtensionKit/Extensions/SecurityPrivacyExtension.appex"
+    ));
+    let name_there = settings.map(|settings| {
+        settings.localizedStringForKey_value_table(ns_string!("ACCESSIBILITY"), Some(name), None)
+    });
+    name_there.map_or_else(|| name.to_string(), |name| name.to_string())
+}
+
+/// Prints which permissions are granted, and whether the chosen model can answer with what
+/// `accounts` have for it. With `should_request`, first asks macOS to show its prompts for the
+/// missing ones, which also adds this app to the lists in System Settings.
 ///
 /// # Errors
 /// Returns an error if standard output cannot be written.
-pub fn report(should_request: bool) -> anyhow::Result<()> {
+pub fn report(should_request: bool, accounts: &Accounts) -> anyhow::Result<()> {
     if should_request {
         request_missing();
     }
     // SAFETY: takes no arguments, has no preconditions and only reads system state.
     let can_capture = unsafe { CGPreflightScreenCaptureAccess() };
+    let control_list = accessibility_list_name();
     let checks = [
-        ("Accessibility (read and control other apps)", is_accessibility_trusted(), "Accessibility"),
-        ("Posting mouse and keyboard events", can_post_events(), "Accessibility"),
+        ("Accessibility (read and control other apps)", is_accessibility_trusted(), control_list.as_str()),
+        ("Posting mouse and keyboard events", can_post_events(), control_list.as_str()),
         ("Screen recording (seeing the screen)", can_capture, "Screen & System Audio Recording"),
     ];
     let mut out = std::io::stdout().lock();
@@ -84,6 +102,25 @@ pub fn report(should_request: bool) -> anyhow::Result<()> {
             "Recognising speech without the network: not available\n  Turn on Dictation in System Settings > Keyboard so macOS downloads what it needs."
         )?,
     }
+    match osd_engine::local::missing_speech_bytes(&crate::live::speech_models_folder()?) {
+        0 => writeln!(out, "Models that hear and speak on this Mac: ready")?,
+        bytes => writeln!(
+            out,
+            "Models that hear and speak on this Mac: {} MB to fetch, which a session does as it starts",
+            bytes.div_ceil(1_000_000)
+        )?,
+    }
+    let model = brains::load().unwrap_or_else(|| brains::CLAUDE.to_owned());
+    match accounts.access(&model) {
+        Ok(_) => writeln!(out, "Who answers: {model}, for which everything is there")?,
+        Err(missing) => writeln!(out, "Who answers: {model}, which cannot yet\n  {missing}")?,
+    }
+    let account = accounts.chatgpt();
+    match account.email().filter(|_| account.is_signed_in()) {
+        Some(person) => writeln!(out, "ChatGPT plan: signed in as {person}")?,
+        None if account.is_signed_in() => writeln!(out, "ChatGPT plan: signed in")?,
+        None => writeln!(out, "ChatGPT plan: not signed in")?,
+    }
     if checks.iter().any(|(_, is_granted, _)| !is_granted) {
         writeln!(
             out,
@@ -105,10 +142,27 @@ pub fn request_missing() {
     if !can_post_events() {
         request_input_permission();
     }
+    request_screen_recording();
+}
+
+/// Asks macOS to show its prompt for Screen Recording if that is missing, which also adds this
+/// app to its list in System Settings.
+pub fn request_screen_recording() {
     // SAFETY: both take no arguments and have no preconditions; the second may show a dialog.
     unsafe {
         if !CGPreflightScreenCaptureAccess() {
             CGRequestScreenCaptureAccess();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_list_has_a_name_and_not_just_the_key_of_one() {
+        let name = accessibility_list_name();
+        assert!(!name.is_empty() && name != "ACCESSIBILITY", "{name}");
     }
 }

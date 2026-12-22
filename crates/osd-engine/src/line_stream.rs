@@ -4,6 +4,8 @@
 //! arbitrary pieces. Waiting for the whole object would delay the first action, so this reads
 //! the `commands` string as it arrives and hands over each line the moment it is complete.
 
+use crate::MAIN_DISPLAY;
+
 /// The argument that carries the command lines.
 const FIELD: &str = "commands";
 
@@ -98,15 +100,29 @@ pub struct LineStream {
     line: String,
     /// First half of a surrogate pair, waiting for its second half.
     high_surrogate: Option<u16>,
+    /// A line to hand over ahead of the first one.
+    opening: Option<String>,
 }
 
 impl Default for LineStream {
     fn default() -> Self {
-        Self { state: State::Seeking(Seeker::default()), line: String::new(), high_surrogate: None }
+        Self {
+            state: State::Seeking(Seeker::default()),
+            line: String::new(),
+            high_surrogate: None,
+            opening: None,
+        }
     }
 }
 
 impl LineStream {
+    /// Reads a call whose positions are in the picture of `display`. Its lines begin with one
+    /// that says so, unless that is the main one.
+    pub fn on_display(display: u32) -> Self {
+        let opening = (display != MAIN_DISPLAY).then(|| format!("on display {display}"));
+        Self { opening, ..Self::default() }
+    }
+
     /// Feeds the next piece of the arguments and returns the lines it completed. Blank lines
     /// are dropped. A line is complete only at a line break or at the closing quote, so a
     /// reply that is cut off never yields a partial command.
@@ -223,6 +239,7 @@ impl LineStream {
             line.pop();
         }
         if !line.trim().is_empty() {
+            lines.extend(self.opening.take());
             lines.push(line);
         }
     }
@@ -235,6 +252,16 @@ mod tests {
     fn feed_all(pieces: &[&str]) -> Vec<String> {
         let mut stream = LineStream::default();
         pieces.iter().flat_map(|piece| stream.feed(piece)).collect()
+    }
+
+    #[test]
+    fn a_call_on_another_display_begins_with_a_line_that_says_so() {
+        let mut stream = LineStream::on_display(2);
+        assert!(stream.feed("{\"commands\":\"\\nclick").is_empty(), "no line has ended yet");
+        let lines = stream.feed(" 1,1\\nclick 2,2\"}");
+        assert_eq!(lines, ["on display 2", "click 1,1", "click 2,2"]);
+        assert_eq!(osd_command::parse_line(&lines[0]), Ok(osd_command::Command::OnDisplay(2)));
+        assert_eq!(LineStream::on_display(1).feed("{\"commands\":\"stop\"}"), ["stop"]);
     }
 
     #[test]

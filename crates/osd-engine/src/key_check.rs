@@ -1,14 +1,15 @@
 //! Asks the service whether an API key is accepted, before a session is built on it.
 
+use crate::provider::Provider;
 use crate::realtime::ApiKey;
 use serde_json::Value;
 use std::time::Duration;
 use ureq::http::HeaderValue;
 
-/// A cheap request that needs nothing but a valid key.
+/// A cheap OpenAI request that needs nothing but a valid key.
 const ENDPOINT: &str = "https://api.openai.com/v1/models";
 /// A person is waiting on this answer.
-const TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(8);
 
 /// What the service said about a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,7 +23,7 @@ pub enum KeyCheck {
     Unknown(String),
 }
 
-/// What an answer says about the key that was sent with the request. `body` is the
+/// What OpenAI's answer says about the key that was sent with the request. `body` is the
 /// answer's JSON, when it could be read.
 ///
 /// A 401 is not always a bad key: a restricted key that may not list models gets one too,
@@ -51,8 +52,15 @@ pub fn verdict(status: u16, body: Option<&Value>) -> KeyCheck {
     }
 }
 
-/// Asks the service about `api_key`. Blocks for at most a few seconds.
-pub fn check(api_key: &ApiKey) -> KeyCheck {
+/// Asks `provider` about `api_key`. Blocks for at most a few seconds.
+pub fn check(provider: Provider, api_key: &ApiKey) -> KeyCheck {
+    match provider {
+        Provider::Anthropic => crate::claude::check_key(api_key),
+        Provider::OpenAi => check_with_openai(api_key),
+    }
+}
+
+fn check_with_openai(api_key: &ApiKey) -> KeyCheck {
     let auth = format!("Bearer {}", api_key.expose());
     if api_key.is_empty() || HeaderValue::from_str(&auth).is_err() {
         return KeyCheck::Refused;
@@ -131,7 +139,9 @@ mod tests {
     #[test]
     fn empty_or_header_invalid_keys_are_refused_without_network() {
         for raw in ["", "   ", "sk-a\nb", "sk-é"] {
-            assert_eq!(check(&ApiKey::new(raw)), KeyCheck::Refused, "{raw:?}");
+            for provider in [Provider::Anthropic, Provider::OpenAi] {
+                assert_eq!(check(provider, &ApiKey::new(raw)), KeyCheck::Refused, "{raw:?} {provider:?}");
+            }
         }
     }
 }

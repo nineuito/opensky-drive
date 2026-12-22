@@ -1,6 +1,6 @@
 [package]
 name = "osd-capture"
-description = "Screen capture for OpenSkyDrive: downscaled JPEG pictures of the primary display"
+description = "Screen capture for OpenSkyDrive: downscaled JPEG pictures of the displays"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

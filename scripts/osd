@@ -6,8 +6,8 @@
 # - Relative paths in the arguments are resolved against the directory you run this from.
 # - Ctrl-C or TERM stops the app, which releases held keys and buttons first.
 # - The environment is NOT passed on (macOS starts apps with a clean one), so an exported
-#   OPENAI_API_KEY is ignored here: store the key in the keychain instead. RUST_LOG is the
-#   one exception.
+#   ANTHROPIC_API_KEY is ignored here: put the key in the repository's .env file or in the
+#   keychain instead. RUST_LOG is the one exception.
 # - The app's exit status is not passed through, because `open` does not report it.
 #
 # Usage: scripts/osd doctor --request
@@ -55,11 +55,16 @@ environment=()
 if [ -n "${RUST_LOG:-}" ]; then
     environment=(--env "RUST_LOG=$RUST_LOG")
 fi
+env_file=()
+if [ -f "$root/.env" ]; then
+    env_file=(--env-file "$root/.env")
+fi
 
 # In the background, so the traps above run as soon as a signal arrives.
 open -n -W -a "$app" --stdin "$input" --stdout "$work/out" --stderr "$work/err" \
     ${environment[@]+"${environment[@]}"} \
-    --args --working-dir "$PWD" --launch-id "$launch_id" "$@" 2> "$work/open_err" &
+    --args --working-dir "$PWD" --launch-id "$launch_id" ${env_file[@]+"${env_file[@]}"} "$@" \
+    2> "$work/open_err" &
 wait $! || true
 # `open` complains when the app has already exited before it starts waiting; that is normal
 # for the quick subcommands.

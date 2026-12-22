@@ -10,6 +10,44 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **Claude as the model, with hearing and voice on the Mac:** `--model` takes a Claude model, and
+  `claude-haiku-5-5` is the default; `gpt-realtime-2.1` works as before. Speech is recognised by
+  Parakeet TDT 0.6B v3 while the person speaks, in Ukrainian, Russian, English and mixes of them,
+  and replies are spoken by Supertonic 3 as they are written (`--voice F1` to `F5`, `M1` to `M5`).
+  The model is asked at the first pause, and the answer is dropped if the person goes on. On an M4
+  the first sound of a reply came 1.3 to 1.8 s after the last word. `--effort` sets how much the
+  model thinks. The key comes from the `.env` file, `ANTHROPIC_API_KEY` or the keychain.
+- **A choice of who answers, and GPT through a ChatGPT plan:** **Brain** in the menu changes the
+  model in the middle of a conversation. The new one gets ready while the one before goes on, takes
+  over the conversation and the task, and answers after the next start too. **Continue with
+  ChatGPT** signs the person in with their browser and lets the models of their plan answer, within
+  its limits and without an API key; hearing and voice stay on the Mac. When the plan is used up,
+  the task waits and the app offers Claude, which takes up what was asked last. `sign-in` and
+  `sign-out` do the same from the command line, `--model` names a model for one session, and
+  `doctor` says who answers and what is missing.
+- **The speech models fetch themselves:** the first start gets them from Hugging Face (772 MB, in
+  a fixed version, each file compared with its checksum) and goes on where it was after a broken
+  connection. The pill at the top of the screen shows how far that is and when the Mac is ready to
+  hear, and written requests are answered meanwhile. `doctor` says what is missing.
+- **Memory across sessions:** a journal on the Mac holds what was asked, answered, opened and in
+  front, so "open what we did in the first hour" works ten hours later. In quiet minutes the model
+  goes through what is new, keeps a line for each thing that was done and at most 40 lasting facts,
+  and drops those that no longer matter. The model looks older things up with `recall` and keeps or
+  drops a fact with `remember`. **Memory** in the menu shows it, stops it and forgets everything;
+  `--no-memory` starts without it.
+- **Every display:** the model sees all displays, an iPad over Sidecar included, each in a picture
+  of its own, and works on any of them. `on display N` says which one the positions of the next
+  lines are in, and `window display N` moves the frontmost window to it. The cursor, the drawings
+  and the board show up on the right one.
+- **The Mac from the phone:** **Phone Remote** in the menu opens a page for the phone through the
+  person's own Tailscale network. It shows the screens live, zooms in sharply, takes written
+  requests and shows the replies, and lets the person tap, drag, scroll and type by themselves.
+  The link carries a key and can be replaced. Off at first.
+- **Exact sums:** a `calculate` tool works out what the model would otherwise do in its head.
+- **One session at a time:** a second copy opened during a session says so and quits, so that two
+  never hear and do the same thing.
+- **`open /PATH`** opens a document, a picture, a video or a folder in its usual app, and nothing
+  that macOS would run or install.
 - **Teaching board:** a `board` tool opens a chalkboard over a dimmed screen (centred, 70% of it; click-through, never takes the keyboard, kept out of screen captures) and draws one step at a time: Mermaid diagrams in a hand-drawn look, KaTeX formulas, highlighted code, lists, text and boxed notes, each stroking or wiping on. The page and its libraries (Mermaid 12.4.1, KaTeX 0.19.1, highlight.js 11.13.0, Rough.js 4.6.6, the Kalam font) ship inside the app, about 6.3 MB, and load nothing from the network under a strict content policy. A diagram that does not parse comes back to the model with the parser's error to fix once, then is shown as a list of its labels. Esc Esc or Stop puts it away. In a run of 30 diagrams written by the text model, 29 drew on the first try and the first stroke showed in about 25 ms (p50); `cargo run -p osd-board --example board_eval` measures it.
 - **Lessons on the board:** an `explain` tool plans a short lesson (outline, 2 to 7 steps, common mistakes, check questions) with the fast text model and teaches it step by step on the board; the model says each step's line and calls `board` `next` for the next one. The board opens with a thinking mark at once; the lesson planner's answer is streamed, so step 1 is drawn as soon as it is written while the rest arrives. It reads what is on the screen first: the front window, and on a YouTube video its title, time and the transcript if its panel is open, plus the text on the frame (Vision). It pauses the video with `k` and plays it again when the board closes with `resume_video: true`. A large or full-screen video gets a board over the whole screen with the paused frame pinned in its corner. `--lesson-model` and `--lesson-effort` pick the planner (empty model turns lessons off). On 10 concepts, step 1 was on the board in 1.3 s (p50, 2.4 s p90) after the planner was asked, and every planned block drew; `cargo run -p osd-board --example lesson_eval` measures it.
 - **Point, zoom in, quiz and save on the board:** `board` `point` says what the mouse pointer is on (step, diagram node, list point, formula or code) and circles it in chalk, so "what does this mean?" works; `explain` with `about` opens a closer-look board titled "Lesson › Part" over the lesson (up to 3 deep) and `board` `up` brings the lesson back as it was; during a lesson `back` steps the lesson back so `next` redraws it and `again` repeats the current line; `board` `quiz` asks the lesson's check questions one at a time and shows each short answer with `answer_shown: true`; `board` `save` writes `notes.md` (steps, diagrams, formulas, code, mistakes, questions with answers) and `board.pdf` of the whole board into `~/Documents/OpenSkyDrive Notes/<date> <title>/`. Offline, every node of six kinds of diagram was found by its centre (25 of 25); `cargo run -p osd-board --example board_eval -- --t3` checks it.
@@ -75,6 +113,14 @@ the version and date.
   come in time stops the rest of the chain.
 
 ### Changed
+- **Less waiting between steps:** a picture of the screen takes about 55 ms instead of 150, and the
+  app looks sooner and more often at whether the screen has come to rest, and goes on as soon as an
+  opened app shows a window.
+- **Approval before risky steps is a choice:** **Ask Before Risky Clicks** in the menu turns it on;
+  it is off at first, and the choice is kept between launches.
+- **Looking for a newer release** happens only with `--update-check`: a release of the original
+  would replace this version. `--no-update-check` is gone.
+- Building needs Rust 1.94.1 or later.
 - **A livelier cursor:** at rest the wing hovers, breathes and drifts a little. A long
   flight pulls back before it takes off, stretches along its path, flies a touch past
   the target and settles on it, leaving a glowing trail. A click presses the wing flat
@@ -91,6 +137,16 @@ the version and date.
   measuring its cost (#85).
 
 ### Fixed
+- **Permissions that last:** apps signed with the identity that `scripts/signing-identity.sh` makes,
+  once, keep Accessibility, Screen Recording and Microphone access when they are rebuilt. Before,
+  System Settings went on showing them switched on for the earlier build, and the app asked for
+  them without end.
+- **One permission at a time:** the dialog asks for one permission, by the name macOS itself gives
+  its list (27.2 calls Accessibility "Device Control and Data Access"), and goes on by itself once
+  it is on. **Check Again** says when it is still off and opens the right list. Before, the dialog
+  sent people to a list that is not there, and a running app never saw that it was allowed.
+- **Opened from Finder,** an app in the `target` folder reads the same `.env` as `scripts/osd`. When
+  the key in it is refused, one pasted into the app is used.
 - **Audio:** a speaker that reports a rate of 0 no longer loses queued speech, the
   playback queue can no longer grow past its limit, and the audio clocks use exact integer
   math with no overflow (#53, #54, #66, #68, #76, thanks @GDemay).
@@ -112,6 +168,7 @@ the version and date.
 **The wake word says why it cannot hear:** with Dictation turned off, macOS refuses every recognition. The session now ends with a message saying to turn Dictation on (or, with `--talk-key`, carries on with the talk key only) instead of retrying silently, and a recogniser that keeps failing is retried less and less often, with the reason in the session log (#82).
 
 ### Security
+- The files with settings and choices can be read only by the person's own account.
 - **API keys stay out of the session log** when the service reports an error in the middle
   of a session (#51, thanks @GDemay).
 - **Protected apps,** such as password managers, are recognised whatever the letter case of

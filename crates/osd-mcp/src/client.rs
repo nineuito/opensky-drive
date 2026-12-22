@@ -63,7 +63,7 @@ impl McpServer {
     ///
     /// The program runs without a shell, with its own directory added to a `PATH` taken
     /// from this process (so `npx` finds `node`), and with only a few other variables:
-    /// never the OpenAI key or anything else of this process's environment.
+    /// never an API key or anything else of this process's environment.
     ///
     /// # Errors
     /// Returns an error when the program cannot start or does not answer within `timeout`.

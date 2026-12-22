@@ -1,13 +1,28 @@
 //! OpenSkyDrive: voice-first computer control for macOS.
 
 #[cfg(target_os = "macos")]
+mod accounts;
+#[cfg(target_os = "macos")]
 mod audio_check;
 #[cfg(target_os = "macos")]
 mod batch;
 #[cfg(target_os = "macos")]
+mod brain_dialog;
+#[cfg(target_os = "macos")]
+mod brains;
+#[cfg(target_os = "macos")]
+mod calculator;
+#[cfg(target_os = "macos")]
+mod chatgpt_account;
+#[cfg(target_os = "macos")]
 mod cursor_demo;
 #[cfg(target_os = "macos")]
+mod displays;
+#[cfg(target_os = "macos")]
 mod doctor;
+#[cfg(target_os = "macos")]
+mod documents;
+mod env_file;
 #[cfg(target_os = "macos")]
 mod gate;
 #[cfg(target_os = "macos")]
@@ -15,10 +30,16 @@ mod key_store;
 #[cfg(target_os = "macos")]
 mod live;
 #[cfg(target_os = "macos")]
+mod memory_dialog;
+#[cfg(target_os = "macos")]
+mod phone_dialog;
+#[cfg(target_os = "macos")]
 mod reply_setting;
 mod risk;
 #[cfg(target_os = "macos")]
 mod runner;
+#[cfg(target_os = "macos")]
+mod session_lock;
 #[cfg(target_os = "macos")]
 mod session_log;
 #[cfg(target_os = "macos")]
@@ -27,12 +48,16 @@ mod settings;
 mod setup;
 #[cfg(target_os = "macos")]
 mod status_item;
+#[cfg(target_os = "macos")]
+mod switches;
 mod task_words;
 mod toolbox;
 #[cfg(target_os = "macos")]
 mod tutor_setting;
 mod waiting;
 
+#[cfg(target_os = "macos")]
+use brains::Kind;
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -49,6 +74,9 @@ struct Cli {
     /// Set by `scripts/osd`: a token that lets the script find this exact process again.
     #[arg(long, global = true, hide = true)]
     launch_id: Option<String>,
+    /// Set by `scripts/osd`: the repository's `.env` file, which may hold the API key.
+    #[arg(long, global = true, hide = true)]
+    env_file: Option<std::path::PathBuf>,
 }
 
 /// `path` as given when it is absolute, otherwise inside `base`.
@@ -87,14 +115,28 @@ enum CliCommand {
     },
     /// Start a live voice session with the model.
     Start(Box<StartOptions>),
-    /// Ask for the API key again and check the permissions, then start a session.
+    /// Ask again who answers and check the permissions, then start a session.
     Setup,
+    /// Sign in to ChatGPT with your browser, so that a model of your plan can answer.
+    SignIn,
+    /// Sign out of ChatGPT and forget the sign-in.
+    SignOut,
     /// Shows why a session opened from Finder ended; started by that session as it ends.
     #[command(hide = true)]
     FailureDialog {
         /// Why the session ended.
+        #[arg(allow_hyphen_values = true)]
         reason: String,
+        /// It was because the person's ChatGPT plan is used up for now.
+        #[arg(long)]
+        is_plan_used_up: bool,
+        /// The arguments of the session.
+        #[arg(last = true)]
+        session: Vec<String>,
     },
+    /// Prints the missing permissions; started by the app while it asks for one of them.
+    #[command(hide = true)]
+    ReportPermissions,
     /// What opening the app from Finder does, with the options of `start`.
     #[command(hide = true)]
     Open(Box<OpenOptions>),
@@ -129,19 +171,17 @@ enum CliCommand {
     Run(RunOptions),
 }
 
-/// The keychain item `start` reads when none is named.
-const DEFAULT_KEYCHAIN_SERVICE: &str = "openskydrive.openai";
-/// The account of that item.
-const DEFAULT_KEYCHAIN_ACCOUNT: &str = "default";
-
 /// Options for opening the app the way a person does: set up what is missing, then start.
 #[derive(Debug, clap::Args)]
 struct OpenOptions {
     #[command(flatten)]
     start: StartOptions,
-    /// Ask for the API key even when one is stored.
+    /// Ask who answers even when that is settled, and for a new API key.
     #[arg(long, hide = true)]
     ask_for_key: bool,
+    /// Ask who answers even when that is settled.
+    #[arg(long, hide = true)]
+    choose_brain: bool,
     /// Set when the app reopens itself during setup: the closing dialog is still owed.
     #[arg(long, hide = true)]
     after_setup: bool,
@@ -150,21 +190,29 @@ struct OpenOptions {
 /// Options for the `start` subcommand.
 #[derive(Debug, clap::Args)]
 struct StartOptions {
-    /// The realtime model to talk to.
-    #[arg(long, default_value = "gpt-realtime-2.1")]
-    model: String,
-    /// The voice the model speaks with.
-    #[arg(long, default_value = "marin")]
-    voice: String,
+    /// The model to talk to this time, instead of the one chosen in the menu bar under Brain: a
+    /// Claude model such as `claude-haiku-5-5` or one of your ChatGPT plan such as `gpt-6-luna`,
+    /// for which this Mac hears and speaks, or one of the OpenAI Realtime API, such as
+    /// `gpt-realtime-2.1`, which does both by itself.
+    #[arg(long)]
+    model: Option<String>,
+    /// How much a Claude or GPT model thinks before it answers. More is slower [default: low].
+    #[arg(long, value_parser = ["none", "low", "medium", "high", "xhigh", "max"])]
+    effort: Option<String>,
+    /// The voice: `F1` to `F5` or `M1` to `M5` for a Claude or GPT model, one of the service's
+    /// own, such as `cedar`, for a realtime one [default: F1 or marin].
+    #[arg(long)]
+    voice: Option<String>,
     /// Largest width in pixels of the pictures sent to the model.
     #[arg(long, default_value_t = 1280)]
     picture_width: u32,
-    /// Keychain service that holds the OpenAI API key, used when OPENAI_API_KEY is not set.
-    #[arg(long, default_value = DEFAULT_KEYCHAIN_SERVICE)]
-    keychain_service: String,
-    /// Keychain account that holds the OpenAI API key.
-    #[arg(long, default_value = DEFAULT_KEYCHAIN_ACCOUNT)]
-    keychain_account: String,
+    /// Keychain service that holds the API key, used when ANTHROPIC_API_KEY (OPENAI_API_KEY
+    /// for a realtime model) is not set.
+    #[arg(long)]
+    keychain_service: Option<String>,
+    /// Keychain account that holds the API key.
+    #[arg(long)]
+    keychain_account: Option<String>,
     /// Send this text as the first request instead of waiting for speech.
     #[arg(long)]
     say: Option<String>,
@@ -175,8 +223,9 @@ struct StartOptions {
     /// has changed, the model gets a new picture. 0 turns this off.
     #[arg(long, default_value_t = 3.0, value_parser = parse_seconds)]
     watch_seconds: f64,
-    /// Minutes after which the session is renewed. The service ends sessions at 60 minutes;
-    /// renewing earlier keeps the conversation going, with the recent exchange carried over.
+    /// Minutes after which a realtime session is renewed. The service ends sessions at 60
+    /// minutes; renewing earlier keeps the conversation going, with the recent exchange
+    /// carried over.
     #[arg(long, default_value_t = 55.0, value_parser = parse_seconds)]
     session_minutes: f64,
     /// Do not write a log of this session.
@@ -186,27 +235,32 @@ struct StartOptions {
     /// assistant's own pictures still leave them out. Use the packaged app (`scripts/osd`).
     #[arg(long)]
     record: bool,
-    /// The vision model that `find` asks for exact positions of things the voice model
-    /// cannot aim at by itself. It must accept a reasoning effort. An empty name turns
-    /// `find` off.
-    #[arg(long, default_value = "gpt-6-luna")]
-    locator_model: String,
-    /// The text model `explain` asks to plan a lesson. A fast one keeps the wait short: the
-    /// board shows step 1 within a few seconds. An empty name turns `explain` off.
-    #[arg(long, default_value = osd_board::lesson::DEFAULT_PLANNER_MODEL)]
-    lesson_model: String,
+    /// The vision model that `find` asks for exact positions of things a realtime model cannot
+    /// aim at by itself. An empty name turns `find` off. Claude and GPT models aim by themselves
+    /// [default for a realtime model: gpt-6-luna].
+    #[arg(long)]
+    locator_model: Option<String>,
+    /// The text model `explain` asks to plan a lesson, from the same company. A fast one keeps
+    /// the wait short: the board shows step 1 within a few seconds. An empty name turns
+    /// `explain` off [default: claude-haiku-5-5 or gpt-6-luna].
+    #[arg(long)]
+    lesson_model: Option<String>,
     /// The reasoning effort asked of the lesson model; `default` sends none and leaves it to
-    /// the model.
-    #[arg(long, default_value = osd_board::lesson::DEFAULT_PLANNER_EFFORT,
-          value_parser = ["default", "none", "low", "medium", "high", "xhigh"])]
-    lesson_effort: String,
+    /// the model [default: low or none].
+    #[arg(long, value_parser = ["default", "none", "low", "medium", "high", "xhigh"])]
+    lesson_effort: Option<String>,
     /// Do not show the assistant's cursor, the wing that moves where it acts and shows whether
     /// it is listening, thinking or speaking. It can be turned back on from the menu bar.
     #[arg(long)]
     no_cursor: bool,
-    /// Do not ask GitHub at start whether a newer version exists.
+    /// Ask GitHub at start whether the original OpenSkyDrive has a newer release, and say so in
+    /// the menu. Installing that one replaces this version and what it adds.
     #[arg(long)]
-    no_update_check: bool,
+    update_check: bool,
+    /// Do not keep the journal of what was asked, opened and in front. It stays on this Mac, and
+    /// lets the assistant find things from hours and days before.
+    #[arg(long)]
+    no_memory: bool,
     /// Sleep until the wake phrase is heard. While asleep the microphone is heard only on
     /// this Mac and nothing is sent; it sleeps again after a quiet spell or "go to sleep".
     /// Needs the Speech Recognition permission and Dictation turned on (System Settings >
@@ -246,6 +300,46 @@ struct StartOptions {
     linger: f64,
 }
 
+#[cfg(target_os = "macos")]
+impl StartOptions {
+    /// The model that answers first.
+    fn model(&self) -> &str {
+        self.model.as_deref().unwrap_or(brains::CLAUDE)
+    }
+
+    /// What that model is.
+    fn kind(&self) -> Kind {
+        Kind::of(self.model())
+    }
+
+    /// The voice: the one asked for, or the usual one of the model's kind.
+    fn voice(&self) -> &str {
+        self.voice.as_deref().unwrap_or_else(|| self.kind().voice())
+    }
+
+    /// The model `find` asks, empty when things are not found by description.
+    fn locator_model(&self) -> &str {
+        self.locator_model.as_deref().map_or_else(|| self.kind().locator_model(), str::trim)
+    }
+
+    /// The model that plans lessons, empty when there are none.
+    fn lesson_model(&self) -> &str {
+        self.lesson_model.as_deref().map_or_else(|| self.kind().lesson_model(), str::trim)
+    }
+
+    /// How much the lesson model thinks; `None` leaves that to the model.
+    fn lesson_effort(&self) -> Option<&str> {
+        let effort = self.lesson_effort.as_deref().unwrap_or_else(|| self.kind().lesson_effort());
+        Some(effort).filter(|effort| *effort != "default")
+    }
+
+    /// As these are, with the model the person chose in an earlier session unless they name one.
+    fn with_chosen_model(mut self) -> Self {
+        self.model = self.model.or_else(brains::load);
+        self
+    }
+}
+
 /// Options for the `run` subcommand.
 #[derive(Debug, clap::Args)]
 struct RunOptions {
@@ -272,20 +366,39 @@ fn main() -> anyhow::Result<()> {
     // the caller's folder would make every system library that asks for the current folder
     // wait on a privacy prompt when that folder is protected (Documents, Desktop, ...).
     let base = cli.working_dir.as_deref();
+    let env_file = cli.env_file.map(|path| resolve(base, &path)).or_else(env_file::of_this_build);
+    let env_file = env_file.as_deref();
     let Some(command) = cli.command else {
-        return setup::launch(default_open_options(false));
+        return setup::launch(default_open_options(), env_file);
     };
     match command {
-        CliCommand::Setup => setup::launch(default_open_options(true)),
-        CliCommand::Open(options) => setup::launch(*options),
-        CliCommand::FailureDialog { reason } => setup::show_failure_dialog(&reason),
-        CliCommand::Doctor { request } => doctor::report(request),
+        CliCommand::Setup => {
+            setup::launch(OpenOptions { ask_for_key: true, ..default_open_options() }, env_file)
+        }
+        CliCommand::ReportPermissions => {
+            print_stdout(&setup::own_permissions_report());
+            Ok(())
+        }
+        CliCommand::Open(options) => setup::launch(*options, env_file),
+        CliCommand::SignIn => chatgpt_account::run_sign_in(),
+        CliCommand::SignOut => chatgpt_account::run_sign_out(),
+        CliCommand::FailureDialog { reason, is_plan_used_up, session } => {
+            setup::show_failure_dialog(&reason, is_plan_used_up, &session)
+        }
+        CliCommand::Doctor { request } => {
+            let accounts = accounts::Accounts::new(&default_open_options().start, env_file);
+            doctor::report(request, &accounts)
+        }
         CliCommand::Inspect => {
-            print_stdout(&runner::inspect_text(runner::default_geometry(None))?);
+            print_stdout(&runner::inspect_text(&runner::desktop_geometry()?)?);
             Ok(())
         }
         CliCommand::Capture { path, max_width } => capture_once(&resolve(base, &path), max_width),
-        CliCommand::Start(options) => live::run(*options),
+        CliCommand::Start(options) => {
+            let options = options.with_chosen_model();
+            let accounts = accounts::Accounts::new(&options, env_file);
+            live::run(options, accounts.into())
+        }
         CliCommand::Logs { path, list } => show_logs(path, list),
         CliCommand::AudioCheck => audio_check::run(),
         CliCommand::CursorDemo { snapshots, tour, frames, idle } => {
@@ -305,15 +418,13 @@ fn main() -> anyhow::Result<()> {
 
 /// The options of opening the app with nothing said.
 #[cfg(target_os = "macos")]
-fn default_open_options(should_ask_for_key: bool) -> OpenOptions {
+fn default_open_options() -> OpenOptions {
     #[derive(Parser)]
     struct Defaults {
         #[command(flatten)]
         options: OpenOptions,
     }
-    let mut options = Defaults::parse_from(["openskydrive"]).options;
-    options.ask_for_key = should_ask_for_key;
-    options
+    Defaults::parse_from(["openskydrive"]).options
 }
 
 /// Writes `text` to standard output. A closed pipe is not an error worth reporting.
@@ -475,23 +586,23 @@ mod tests {
         let Ok(Cli { command: Some(CliCommand::Start(start)), .. }) = parse_cli(&["start"]) else {
             panic!("start should parse");
         };
-        assert_eq!(format!("{:?}", default_open_options(false).start), format!("{start:?}"));
-        assert!(default_open_options(true).ask_for_key);
-        assert!(!default_open_options(false).after_setup);
+        let options = default_open_options();
+        assert_eq!(format!("{:?}", options.start), format!("{start:?}"));
+        assert!(!options.ask_for_key && !options.choose_brain && !options.after_setup);
     }
 
     #[test]
-    fn start_looks_for_a_newer_version_unless_told_not_to() {
+    fn start_looks_for_a_newer_version_only_when_told_to() {
         let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parse_cli(&["start"]) else {
             panic!("start should parse");
         };
-        assert!(!options.no_update_check);
+        assert!(!options.update_check);
         let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) =
-            parse_cli(&["start", "--no-update-check"])
+            parse_cli(&["start", "--update-check"])
         else {
-            panic!("start --no-update-check should parse");
+            panic!("start --update-check should parse");
         };
-        assert!(options.no_update_check);
+        assert!(options.update_check);
     }
 
     #[test]
@@ -526,21 +637,31 @@ mod tests {
     }
 
     #[test]
-    fn the_failure_dialog_takes_its_reason_as_one_argument() {
-        let Ok(Cli { command: Some(CliCommand::FailureDialog { reason }), .. }) =
+    fn the_failure_dialog_takes_its_reason_as_one_argument_and_the_session_after_it() {
+        let Ok(Cli { command: Some(CliCommand::FailureDialog { reason, is_plan_used_up, session }), .. }) =
             parse_cli(&["failure-dialog", "the service closed the connection"])
         else {
             panic!("failure-dialog should parse");
         };
         assert_eq!(reason, "the service closed the connection");
+        assert!(!is_plan_used_up && session.is_empty());
         assert!(parse_cli(&["failure-dialog"]).is_err());
-        // Passed after `--`, a reason that looks like an option is still the reason.
-        let Ok(Cli { command: Some(CliCommand::FailureDialog { reason }), .. }) =
-            parse_cli(&["failure-dialog", "--", "--odd reason"])
+        // A reason that looks like an option is still the reason.
+        let given = ["failure-dialog", "--odd reason", "--is-plan-used-up", "--", "open", "--voice", "M1"];
+        let Ok(Cli { command: Some(CliCommand::FailureDialog { reason, is_plan_used_up, session }), .. }) =
+            parse_cli(&given)
         else {
-            panic!("a reason after -- should parse");
+            panic!("a session after -- should parse");
         };
         assert_eq!(reason, "--odd reason");
+        assert!(is_plan_used_up);
+        assert_eq!(session, ["open", "--voice", "M1"]);
+    }
+
+    #[test]
+    fn the_app_can_ask_a_new_process_for_the_permissions() {
+        let parsed = parse_cli(&["report-permissions"]);
+        assert!(matches!(parsed, Ok(Cli { command: Some(CliCommand::ReportPermissions), .. })));
     }
 
     #[test]
@@ -593,8 +714,8 @@ mod tests {
 
     #[test]
     fn the_update_check_flag_takes_no_value() {
-        assert!(parse_cli(&["start", "--no-update-check=yes"]).is_err());
-        assert!(parse_cli(&["start", "--no-update-check", "yes"]).is_err());
+        assert!(parse_cli(&["start", "--update-check=yes"]).is_err());
+        assert!(parse_cli(&["start", "--update-check", "yes"]).is_err());
     }
 
     #[test]

@@ -112,7 +112,7 @@ while IFS=$'\037' read -r id start request done_when fails_if seconds; do
         is_done_shown_before=true
     fi
     began=$(date +%s)
-    "$root/scripts/osd" start --no-audio --no-update-check ${keychain_args[@]+"${keychain_args[@]}"} \
+    "$root/scripts/osd" start --no-audio ${keychain_args[@]+"${keychain_args[@]}"} \
         --say "$request" > "$work/$id.out" 2>&1 &
     session_pid=$!
     outcome="time up"

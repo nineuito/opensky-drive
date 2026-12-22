@@ -326,6 +326,17 @@ impl WakeListener {
         }
     }
 
+    /// Wakes the assistant for a request that does not come through the microphone: nothing
+    /// that was heard before is part of it.
+    pub(super) fn wake(&self) {
+        let mut state = self.lock();
+        let now = state.ring.heard();
+        if state.gate.wake_now(now).is_some() {
+            self.shared.is_asleep.store(false, Ordering::SeqCst);
+            session_log::record("wake", "awake for a request from the phone");
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }

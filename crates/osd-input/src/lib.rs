@@ -15,7 +15,10 @@ mod sink;
 pub mod macos;
 
 pub use executor::{Executor, ExecutorConfig, KEY_GAP};
-pub use geometry::{PictureGeometry, ScreenPoint, WindowOnScreen, owners_under};
+pub use geometry::{
+    DesktopGeometry, DisplayGeometry, PictureGeometry, ScreenPoint, WindowOnScreen, front_window_of,
+    owners_under,
+};
 pub use key_watch::{
     ESCAPE_KEY_CODE, KeyDown, KeyWatch, PersonKey, RIGHT_OPTION_KEY_CODE, STOP_GESTURE_WINDOW,
     on_modifier_change,
@@ -30,17 +33,18 @@ pub enum InputError {
     #[error("This command is not a mouse or keyboard command.")]
     NotInput,
     /// A coordinate was outside the picture the model was shown.
-    #[error("Coordinates {x},{y} are outside the {width}x{height} picture.")]
+    #[error("Coordinates {point} are outside the {width}x{height} picture.")]
     OutsidePicture {
-        /// Requested x.
-        x: f64,
-        /// Requested y.
-        y: f64,
+        /// The position asked for.
+        point: osd_command::Point,
         /// Picture width in pixels.
         width: f64,
         /// Picture height in pixels.
         height: f64,
     },
+    /// A position named a display that is not there.
+    #[error("There is no display {0}.")]
+    NoDisplay(u32),
     /// The hotkey name is not in the table.
     #[error("Unsupported hotkey `{0}`.")]
     UnknownHotkey(String),
@@ -69,8 +73,6 @@ pub enum InputError {
     #[error("Input was cancelled.")]
     Cancelled,
     /// Accessibility permission is missing.
-    #[error(
-        "Input permission is missing. Allow this app in System Settings > Privacy & Security > Accessibility."
-    )]
+    #[error("Input permission is missing. Run `openskydrive doctor --request`.")]
     PermissionDenied,
 }

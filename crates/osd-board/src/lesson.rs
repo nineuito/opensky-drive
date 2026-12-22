@@ -230,7 +230,7 @@ pub fn screen_text(text: &str, max: usize) -> String {
 }
 
 /// The planner's standing instructions. Our own wording.
-fn planner_instructions(depth: Depth) -> String {
+pub fn planner_instructions(depth: Depth) -> String {
     let (fewest, most) = depth.steps();
     format!(
         "You plan short lessons that a voice assistant teaches on a chalkboard while the person listens. \

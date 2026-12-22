@@ -241,6 +241,12 @@ impl BoardWindow {
         self.load();
     }
 
+    /// Lets screen recordings and screen sharing see the board, or hides it again.
+    pub fn set_visible_in_recordings(&self, is_visible: bool) {
+        let sharing = if is_visible { NSWindowSharingType::ReadOnly } else { NSWindowSharingType::None };
+        self.window.setSharingType(sharing);
+    }
+
     /// True once the page has loaded and can take calls.
     pub fn is_ready(&self) -> bool {
         self.is_ready
@@ -256,6 +262,10 @@ impl BoardWindow {
                 return;
             }
         };
+        let is_opening = matches!(call, BoardCall::Open { .. });
+        if is_opening {
+            self.fit_screen();
+        }
         let staging = match stage {
             None => Staging::default(),
             Some(stage) => {
@@ -272,7 +282,7 @@ impl BoardWindow {
         let context = Context { frame, step: sending.step, is_last_try: sending.is_last_try };
         let id = sending.id;
         let script = page::script(&page::message_staged(id, &call, &context, &staging));
-        if matches!(call, BoardCall::Open { .. }) {
+        if is_opening {
             self.show();
         }
         self.pending.insert(id, Pending { call, answer });
@@ -378,6 +388,22 @@ impl BoardWindow {
         // SAFETY: no configuration means the whole view; the block is kept alive by WebKit
         // until it has been called.
         unsafe { self.web_view.takeSnapshotWithConfiguration_completionHandler(None, &handler) };
+    }
+
+    /// Covers the primary display as it is now: another one may have become it since, or its
+    /// size may have changed.
+    fn fit_screen(&mut self) {
+        if self.placement != Placement::Screen {
+            return;
+        }
+        let mtm = MainThreadMarker::from(&*self.window);
+        let Some(screen) = NSScreen::screens(mtm).firstObject() else { return };
+        let frame = screen.frame();
+        if frame != self.window.frame() {
+            self.window.setFrame_display(frame, false);
+            self.frame = board_rect(frame.size.width, frame.size.height);
+            self.screen_size = (frame.size.width, frame.size.height);
+        }
     }
 
     fn show(&self) {

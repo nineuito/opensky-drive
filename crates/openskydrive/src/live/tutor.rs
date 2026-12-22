@@ -10,6 +10,9 @@
 mod ad_skip;
 mod frame_step;
 
+use super::adviser::Adviser;
+use super::brain::Slot;
+use super::sight::Sight;
 use super::{BOARD_WAIT, IS_SHUTTING_DOWN, Worker, protected_frontmost_app};
 use crate::batch::{self, CallLog};
 use crate::session_log;
@@ -19,10 +22,7 @@ use osd_board::page::{BlockOutcome, PageReply};
 use osd_board::{BoardCall, BoardHandle, LessonStage, Outcome};
 use osd_board::{drill, notes};
 use osd_capture::TextLevel;
-use osd_capture::macos::ScreenCapturer;
 use osd_command::{Command, Key, KeyChord, Modifiers};
-use osd_engine::locate::LocateClient;
-use osd_engine::realtime::ApiKey;
 use osd_inspect::video::{self, FrontPage, PlayerState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,14 +67,10 @@ const FRAME_WIDTH: u32 = 1280;
 const TRANSCRIPT_BEFORE_S: f64 = 60.0;
 const TRANSCRIPT_AFTER_S: f64 = 15.0;
 
-/// The lesson planner: the fast text model, its key and the session's connection to it.
+/// The lesson planner: the fast text model and the session's connection to it.
 pub(super) struct Planner {
-    pub(super) api_key: ApiKey,
-    pub(super) model: String,
-    /// The reasoning effort asked for, or `None` for a model that takes none.
-    pub(super) effort: Option<String>,
+    pub(super) adviser: Slot<Adviser>,
     pub(super) meter: Arc<osd_engine::cost::Meter>,
-    pub(super) client: LocateClient,
 }
 
 /// How long making the board's PDF may take, for each of its parts.
@@ -839,12 +835,7 @@ fn wait_for_rest(pending: PendingRest, is_interrupted: &dyn Fn() -> bool) -> Res
 
 impl Worker {
     /// Carries out an `explain` call and returns the result for the model.
-    pub(super) fn explain(
-        &self,
-        arguments: &str,
-        turn: u64,
-        capturer: &mut Option<ScreenCapturer>,
-    ) -> String {
+    pub(super) fn explain(&self, arguments: &str, turn: u64, sight: &mut Sight) -> String {
         let (Some(board), Some(planner)) = (&self.board, &self.planner) else {
             return "Lessons are not available in this session: teach with `board` instead.".to_owned();
         };
@@ -894,7 +885,7 @@ impl Worker {
         let read_started = Instant::now();
         // A closer look keeps the board where it is: the screen under it is the same.
         let (mut screen, text) = if args.use_screen && !is_drill {
-            self.read_screen(turn, capturer, earlier_pause)
+            self.read_screen(turn, sight, earlier_pause)
         } else {
             (Screen::default(), None)
         };
@@ -1417,12 +1408,7 @@ impl Worker {
 
     /// Ends the lesson when the board closes, and plays the paused video again when asked.
     /// Returns a sentence to add to the close's result, if any.
-    pub(super) fn end_lesson(
-        &self,
-        resume_video: bool,
-        turn: u64,
-        capturer: &mut Option<ScreenCapturer>,
-    ) -> Option<String> {
+    pub(super) fn end_lesson(&self, resume_video: bool, turn: u64, sight: &mut Sight) -> Option<String> {
         // Also drops the lesson's frame: the next `frame` shows the screen as it is then.
         self.forget_lesson();
         // Taken either way: once the board is closed, a later resume must not play a video
@@ -1434,17 +1420,12 @@ impl Worker {
         let Some(paused) = paused else {
             return Some("No video was paused for this board.".to_owned());
         };
-        Some(self.play_paused_video(&paused, turn, capturer).sentence().to_owned())
+        Some(self.play_paused_video(&paused, turn, sight).sentence().to_owned())
     }
 
     /// Plays the `paused` video again with `k`, only when its page is still in front and its
     /// player reads as paused; see [`Replay`] for what came of it.
-    pub(super) fn play_paused_video(
-        &self,
-        paused: &PausedVideo,
-        turn: u64,
-        capturer: &mut Option<ScreenCapturer>,
-    ) -> Replay {
+    pub(super) fn play_paused_video(&self, paused: &PausedVideo, turn: u64, sight: &mut Sight) -> Replay {
         let page = osd_inspect::macos::read_front_page(RESUME_READ_BUDGET).ok();
         let is_same_video =
             page.as_ref().is_some_and(|page| paused.is_on(page.process_id, page.address.as_deref()));
@@ -1458,7 +1439,7 @@ impl Worker {
         match is_playing.flatten() {
             Some(true) => Replay::AlreadyPlaying,
             Some(false) if should_press_k(true, Some(false), true, focus.as_deref()) => {
-                if self.press_k(turn, capturer) {
+                if self.press_k(turn, sight) {
                     session_log::record("lesson", "video resumed");
                     Replay::Played
                 } else {
@@ -1476,20 +1457,20 @@ impl Worker {
     fn read_screen(
         &self,
         turn: u64,
-        capturer: &mut Option<ScreenCapturer>,
+        sight: &mut Sight,
         earlier_pause: Option<PausedVideo>,
     ) -> (Screen, Option<PendingText>) {
         if self.shared.is_asleep.load(Ordering::SeqCst) || protected_frontmost_app().is_some() {
             return (Screen::default(), None);
         }
         let started = Instant::now();
-        let ready = match self.ready_video(turn, capturer, "lesson", earlier_pause) {
+        let ready = match self.ready_video(turn, sight, "lesson", earlier_pause) {
             VideoReady::Ready(ready) => ready,
             VideoReady::AdPlaying => return (Screen { is_ad_playing: true, ..Screen::default() }, None),
             VideoReady::Stopped => return (Screen::default(), None),
         };
         let area = ready.player.player.or(ready.page.window_frame);
-        let jpeg = area.and_then(|area| self.capture_area(area, capturer));
+        let jpeg = area.and_then(|area| self.capture_area(area, sight));
         let capture_ms = started.elapsed().as_millis();
         let text = jpeg.clone().and_then(PendingText::start);
         session_log::record(
@@ -1525,7 +1506,7 @@ impl Worker {
     pub(super) fn ready_video(
         &self,
         turn: u64,
-        capturer: &mut Option<ScreenCapturer>,
+        sight: &mut Sight,
         tag: &str,
         earlier_pause: Option<PausedVideo>,
     ) -> VideoReady {
@@ -1594,7 +1575,7 @@ impl Worker {
             step = recheck_step(player.is_playing, is_playing, focus.as_deref());
         }
         let is_paused_by_us = match step {
-            PauseStep::Press => self.press_k(turn, capturer),
+            PauseStep::Press => self.press_k(turn, sight),
             PauseStep::TakeOwnPause => true,
             PauseStep::Recheck | PauseStep::Leave => false,
         };
@@ -1715,11 +1696,11 @@ impl Worker {
     }
 
     /// Sends `k`, YouTube's play/pause key, the way a `press` line does. True when it went.
-    fn press_k(&self, turn: u64, capturer: &mut Option<ScreenCapturer>) -> bool {
+    fn press_k(&self, turn: u64, sight: &mut Sight) -> bool {
         let mut log = CallLog::default();
         // This app's own press is not one the model made, so it is not recorded as one.
         self.is_pressing_own_k.set(true);
-        self.run_line("press k", turn, &mut log, capturer);
+        self.run_line("press k", turn, &mut log, sight);
         self.is_pressing_own_k.set(false);
         !log.has_failed()
     }
@@ -1759,29 +1740,10 @@ impl Worker {
     }
 
     /// A picture of `area` (screen points), at most [`FRAME_WIDTH`] pixels wide.
-    fn capture_area(
-        &self,
-        area: osd_inspect::Frame,
-        capturer: &mut Option<ScreenCapturer>,
-    ) -> Option<Vec<u8>> {
-        if capturer.is_none() {
-            match ScreenCapturer::new(self.picture_width, batch::is_hidden_from_pictures) {
-                Ok(created) => *capturer = Some(created),
-                Err(error) => {
-                    tracing::error!(%error, "screen capture is unavailable");
-                    return None;
-                }
-            }
-        }
+    fn capture_area(&self, area: osd_inspect::Frame, sight: &mut Sight) -> Option<Vec<u8>> {
         // Two pixels a point on a Retina screen; no wider than needed.
         let width = ((area.width * 2.0).round() as u32).clamp(1, FRAME_WIDTH);
-        match capturer.as_ref()?.capture_area(area.x, area.y, area.width, area.height, width) {
-            Ok(frame) => Some(frame.jpeg),
-            Err(error) => {
-                tracing::warn!(%error, "the video frame could not be captured");
-                None
-            }
-        }
+        sight.look_at_area(self.shared.displays().holding(area), area, width).map(|frame| frame.jpeg)
     }
 
     /// Starts the planner on its own thread. It streams its answer: as soon as step 1 is
@@ -1792,24 +1754,14 @@ impl Worker {
         args: &ExplainArgs,
         screen: &Screen,
     ) -> mpsc::Receiver<PlanEvent> {
-        let request = lesson::planner_request(
-            &planner.model,
-            planner.effort.as_deref(),
-            args,
-            &screen.context,
-            screen.jpeg.as_deref(),
-        );
         let (sender, receiver) = mpsc::channel();
-        let (client, api_key, model, meter) = (
-            planner.client.clone(),
-            planner.api_key.clone(),
-            planner.model.clone(),
-            Arc::clone(&planner.meter),
-        );
-        let args = args.clone();
+        let (adviser, meter) = (planner.adviser.get(), Arc::clone(&planner.meter));
+        let (args, context, jpeg) = (args.clone(), screen.context.clone(), screen.jpeg.clone());
         std::thread::spawn(move || {
-            let on_usage = |usage: &osd_engine::cost::TextUsage| {
-                meter.add(&model, &osd_engine::cost::Usage::Text(*usage));
+            let on_usage = |usage: &osd_engine::cost::Usage| {
+                if adviser.is_paid_by_use() {
+                    meter.add(adviser.model(), usage);
+                }
             };
             let mut stream = PlanStream::default();
             let mut on_text = |delta: &str| {
@@ -1818,13 +1770,13 @@ impl Worker {
                     let _ = sender.send(PlanEvent::Start(start));
                 }
             };
-            let result = client.respond_streaming(&api_key, request, &mut on_text, &on_usage);
+            let result = adviser.plan_lesson(&args, &context, jpeg.as_deref(), &mut on_text, &on_usage);
             if stream.is_too_long {
                 session_log::record("lesson", &format!("planner answer cut off past {MAX_PLAN_BYTES} bytes"));
                 let _ = sender.send(PlanEvent::Done(Err("the planner's answer was too long".to_owned())));
                 return;
             }
-            let done = result.map(|body| osd_engine::locate::output_text(&body)).map_err(|error| {
+            let done = result.map_err(|error| {
                 if let osd_engine::locate::LocateError::Refused(status, reason) = &error {
                     session_log::record("lesson", &format!("planner refused (status {status}): {reason}"));
                 }

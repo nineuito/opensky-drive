@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OpenSkyDrive</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#05080f">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Mac">
+<link rel="icon" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="preload" href="/fixel-regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/remote.css">
+<script type="module" src="/main.js"></script>
+</head>
+<body>
+<svg id="shapes" aria-hidden="true">
+  <symbol id="wing" viewBox="50 103 412 324">
+    <polygon class="long" points="462,103 50,283 268,264"/>
+    <polygon class="short" points="462,103 268,264 233,427"/>
+  </symbol>
+  <symbol id="hand" viewBox="0 0 24 24"><path d="M5 3l14 8-6 1.6L10 19z"/></symbol>
+  <symbol id="enlarge" viewBox="0 0 24 24"><path d="M14 4h6v6M10 20H4v-6M20 4l-6.5 6.5M4 20l6.5-6.5"/></symbol>
+  <symbol id="reduce" viewBox="0 0 24 24"><path d="M20 10h-6V4M4 14h6v6M14 10l6.5-6.5M10 14l-6.5 6.5"/></symbol>
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+  <symbol id="eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5s9.5 6.5 9.5 6.5S18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></symbol>
+</svg>
+
+<template id="arrow-shape"><svg aria-hidden="true"><use href="#arrow"/></svg></template>
+
+<main id="app">
+  <section id="stage">
+    <div id="world">
+      <canvas id="whole" width="1" height="1"></canvas>
+      <canvas id="detail" width="1" height="1" hidden></canvas>
+    </div>
+    <p id="notice" role="status" hidden></p>
+  </section>
+
+  <div id="bar">
+    <div id="displays" role="group"></div>
+    <button id="hands-button" class="tool" type="button" aria-pressed="false"><svg><use href="#hand"/></svg></button>
+    <button id="full-button" class="tool" type="button" aria-pressed="false">
+      <svg class="enlarge"><use href="#enlarge"/></svg><svg class="reduce"><use href="#reduce"/></svg>
+    </button>
+  </div>
+
+  <section id="talk">
+    <ol id="lines" aria-live="polite"></ol>
+    <div id="keys" role="group" hidden></div>
+    <div id="now">
+      <span id="sign" aria-hidden="true"><svg class="wing"><use href="#wing"/></svg></span>
+      <span id="doing" role="status"></span>
+      <button id="stop-button" type="button" hidden></button>
+    </div>
+    <form id="request-form" class="sheet">
+      <textarea id="request" rows="1" enterkeyhint="send" autocomplete="off"></textarea>
+      <button class="send" type="submit"><svg class="wing"><use href="#wing"/></svg></button>
+    </form>
+    <form id="typing-form" class="sheet" hidden>
+      <input id="typing" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send">
+      <button id="hide-button" class="tool" type="button" aria-pressed="false"><svg><use href="#eye"/></svg></button>
+      <button class="send" type="submit"><svg class="wing"><use href="#wing"/></svg></button>
+    </form>
+    <p id="trouble" role="alert"></p>
+  </section>
+</main>
+</body>
+</html>

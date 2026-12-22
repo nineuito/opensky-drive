@@ -1,4 +1,4 @@
-//! Screen capture: downscaled JPEG pictures of the primary display.
+//! Screen capture: downscaled JPEG pictures of the displays.
 //!
 //! The pure parts (picture sizing, skipping unchanged pictures) live here; the macOS capture
 //! itself is in [`macos`].
@@ -157,6 +157,13 @@ pub fn picture_size(display_width: f64, display_height: f64, max_width: u32) -> 
     let width = f64::from(max_width.max(MIN_PICTURE_WIDTH)).min(display_width);
     let height = width * display_height / display_width;
     (round_to_even(width), round_to_even(height))
+}
+
+/// The size of a picture of an area that has `width` x `height` pixels on its display: as wide as
+/// `asked`, or as the area itself when it is smaller, with its shape kept.
+pub fn mirror_size(width: f64, height: f64, asked: u32) -> (usize, usize) {
+    let wide = width.min(f64::from(asked)).max(1.0);
+    (wide.round() as usize, (wide * height / width.max(1.0)).round().max(1.0) as usize)
 }
 
 fn round_to_even(value: f64) -> u32 {
@@ -340,10 +347,17 @@ pub struct SettleRule {
 impl Default for SettleRule {
     fn default() -> Self {
         Self {
-            at_least: Duration::from_millis(250),
-            still_for: Duration::from_millis(200),
+            at_least: Duration::from_millis(200),
+            still_for: Duration::from_millis(150),
             at_most: Duration::from_millis(1200),
         }
+    }
+}
+
+impl SettleRule {
+    /// The rule for a wait that starts only `already` after the assistant has acted.
+    pub fn after(self, already: Duration) -> Self {
+        Self { at_least: self.at_least.saturating_sub(already), ..self }
     }
 }
 
@@ -526,8 +540,17 @@ mod tests {
         let still = vec![10_u8; 64];
         assert!(!settler.observe(ms(0), &still));
         assert!(!settler.observe(ms(100), &still));
-        assert!(!settler.observe(ms(200), &still), "still for long enough, but too soon after acting");
-        assert!(settler.observe(ms(250), &still));
+        assert!(!settler.observe(ms(199), &still), "still for long enough, but too soon after acting");
+        assert!(settler.observe(ms(200), &still));
+    }
+
+    #[test]
+    fn a_wait_that_starts_late_only_checks_that_the_screen_is_still() {
+        let mut settler = Settler::new(SettleRule::default().after(ms(800)));
+        let still = vec![10_u8; 64];
+        assert!(!settler.observe(ms(0), &still), "one picture does not tell");
+        assert!(!settler.observe(ms(149), &still));
+        assert!(settler.observe(ms(150), &still));
     }
 
     #[test]
@@ -536,8 +559,8 @@ mod tests {
         assert!(!settler.observe(ms(0), &[10; 64]));
         assert!(!settler.observe(ms(100), &[200; 64]));
         assert!(!settler.observe(ms(250), &[90; 64]), "it changed again");
-        assert!(!settler.observe(ms(400), &[90; 64]), "still for 150 ms only");
-        assert!(settler.observe(ms(450), &[90; 64]));
+        assert!(!settler.observe(ms(350), &[90; 64]), "still for 100 ms only");
+        assert!(settler.observe(ms(400), &[90; 64]));
     }
 
     #[test]
@@ -571,8 +594,8 @@ mod tests {
     fn a_screen_still_for_exactly_the_still_time_settles() {
         let mut settler = Settler::new(SettleRule::default());
         assert!(!settler.observe(ms(50), &[10; 64]));
-        assert!(!settler.observe(ms(249), &[10; 64]), "one millisecond short of both limits");
-        assert!(settler.observe(ms(250), &[10; 64]), "still for exactly 200 ms, at exactly the minimum");
+        assert!(!settler.observe(ms(199), &[10; 64]), "one millisecond short of both limits");
+        assert!(settler.observe(ms(200), &[10; 64]), "still for exactly 150 ms, at exactly the minimum");
     }
 
     #[test]
@@ -587,8 +610,8 @@ mod tests {
         let mut settler = Settler::new(SettleRule::default());
         assert!(!settler.observe(ms(0), &[10; 64]));
         assert!(!settler.observe(ms(300), &[10; 32]), "a different size counts as a change");
-        assert!(!settler.observe(ms(450), &[10; 32]), "still for 150 ms only");
-        assert!(settler.observe(ms(500), &[10; 32]));
+        assert!(!settler.observe(ms(400), &[10; 32]), "still for 100 ms only");
+        assert!(settler.observe(ms(450), &[10; 32]));
     }
 
     #[test]
@@ -621,8 +644,8 @@ mod tests {
     fn a_first_picture_taken_late_still_has_to_be_seen_still() {
         let mut settler = Settler::new(SettleRule::default());
         assert!(!settler.observe(ms(500), &[10; 64]), "past the minimum, but nothing to compare with yet");
-        assert!(!settler.observe(ms(699), &[10; 64]));
-        assert!(settler.observe(ms(700), &[10; 64]));
+        assert!(!settler.observe(ms(649), &[10; 64]));
+        assert!(settler.observe(ms(650), &[10; 64]));
     }
 
     #[test]
@@ -729,6 +752,14 @@ mod tests {
         assert_eq!(picture_size(1512.0, 982.0, 10).0, MIN_PICTURE_WIDTH);
         assert_eq!(picture_size(f64::NAN, 982.0, 1280), (MIN_PICTURE_WIDTH, MIN_PICTURE_WIDTH));
         assert_eq!(picture_size(0.0, 0.0, 1280), (MIN_PICTURE_WIDTH, MIN_PICTURE_WIDTH));
+    }
+
+    #[test]
+    fn what_the_person_sees_is_as_wide_as_they_ask_but_never_more_detailed_than_the_display() {
+        assert_eq!(mirror_size(2940.0, 1912.0, 1184), (1184, 770));
+        assert_eq!(mirror_size(600.0, 390.0, 1184), (600, 390), "a part zoomed in on");
+        assert_eq!(mirror_size(2628.0, 1970.0, 4000), (2628, 1970));
+        assert_eq!(mirror_size(0.4, 0.2, 1184), (1, 1), "less than a pixel");
     }
 
     #[test]

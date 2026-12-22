@@ -1,6 +1,6 @@
 //! The confirm chip: a small panel at the top of the screen that asks the person to approve a
-//! risky step with a click. It takes clicks, unlike the overlay, and is kept out of screen
-//! pictures so the model never sees it to click it.
+//! risky step with a click. It takes clicks, unlike the overlay, and is kept out of the pictures
+//! for the model, which must not see it to click it.
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -85,13 +85,7 @@ pub struct ConfirmChip {
 impl ConfirmChip {
     /// Makes the chip, hidden. `None` when there is no screen.
     pub fn new(mtm: MainThreadMarker) -> Option<Self> {
-        let screen = NSScreen::screens(mtm).firstObject()?;
-        let usable = screen.visibleFrame();
-        let origin = CGPoint::new(
-            usable.origin.x + (usable.size.width - WIDTH) / 2.0,
-            usable.origin.y + usable.size.height - HEIGHT - TOP_GAP,
-        );
-        let frame = CGRect::new(origin, CGSize::new(WIDTH, HEIGHT));
+        let frame = CGRect::new(place(mtm)?, CGSize::new(WIDTH, HEIGHT));
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
             frame,
@@ -104,7 +98,7 @@ impl ConfirmChip {
         panel.setFloatingPanel(true);
         panel.setBecomesKeyOnlyIfNeeded(true);
         panel.setHidesOnDeactivate(false);
-        // Above the overlay, and never in a screen picture: the model must not see it.
+        // Above the overlay, and not in screen pictures: the model must not see it.
         panel.setLevel(NSScreenSaverWindowLevel + 1);
         panel.setSharingType(NSWindowSharingType::None);
         panel.setCollectionBehavior(
@@ -151,12 +145,22 @@ impl ConfirmChip {
         state.answer.replace(Some(answer));
         state.shown_at.set(Some(Instant::now()));
         self.set_text(text);
+        // The main display may have changed since the last question.
+        if let Some(origin) = place(self.panel.mtm()) {
+            self.panel.setFrameOrigin(origin);
+        }
         self.panel.orderFrontRegardless();
     }
 
     /// Changes the text, for the countdown.
     pub fn set_text(&self, text: &str) {
         self.label.setStringValue(&NSString::from_str(text));
+    }
+
+    /// Lets screen recordings and screen sharing see the chip, or hides it from them again.
+    pub fn set_visible_in_recordings(&self, is_visible: bool) {
+        let sharing = if is_visible { NSWindowSharingType::ReadOnly } else { NSWindowSharingType::None };
+        self.panel.setSharingType(sharing);
     }
 
     /// Hides the chip; a click after this answers nothing.
@@ -166,4 +170,13 @@ impl ConfirmChip {
         state.shown_at.set(None);
         self.panel.orderOut(None);
     }
+}
+
+/// Where the chip's lower left corner goes: at the top of the main display, in the middle.
+fn place(mtm: MainThreadMarker) -> Option<CGPoint> {
+    let usable = NSScreen::screens(mtm).firstObject()?.visibleFrame();
+    Some(CGPoint::new(
+        usable.origin.x + (usable.size.width - WIDTH) / 2.0,
+        usable.origin.y + usable.size.height - HEIGHT - TOP_GAP,
+    ))
 }
