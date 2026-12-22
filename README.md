@@ -183,6 +183,8 @@ scripts/osd open
 scripts/osd start
 ```
 
+The app itself keeps the original's name: in System Settings and Spotlight it is OpenSkyDrive.
+
 **The first start takes longer.** It fetches the models that hear and speak (772 MB, once, each
 file compared with its checksum), and macOS prepares them for this Mac, which takes a minute or
 two and happens again only after an update of macOS. A line at the top of the screen shows how far
