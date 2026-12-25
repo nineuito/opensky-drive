@@ -6,7 +6,7 @@ this before running it on a machine that matters.
 ## What leaves your Mac
 
 While a session runs, the app sends to the company whose model answers, Anthropic for Claude and
-OpenAI for a model of your ChatGPT plan:
+OpenAI for GPT:
 
 - what you say, as text. The sound of your microphone is turned into words on the Mac and never
   leaves it,
@@ -53,7 +53,7 @@ Nothing is sent anywhere else.
   writing and forgets everything; `--no-memory` starts without it.
 - **Your choices**, such as the voice and the names you wrote down in the settings, in small files in
   `~/Library/Application Support/OpenSkyDrive` that only your account can read.
-- **Your API key**, in the `.env` file you wrote it into, or in the keychain.
+- **Your API keys**, in the `.env` file you wrote them into, or in the keychain.
 - **Your sign-in to ChatGPT**, if you use your plan, in
   `~/Library/Application Support/OpenSkyDrive/chatgpt.json`, a file only your account can read. It
   lets the app ask the models of your plan and see the address of your account, not your chats.

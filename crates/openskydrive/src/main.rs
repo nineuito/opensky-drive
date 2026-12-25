@@ -236,9 +236,10 @@ struct OpenOptions {
 #[derive(Debug, clap::Args)]
 struct StartOptions {
     /// The model to talk to this time, instead of the one chosen in the menu bar under Brain: a
-    /// Claude model such as `claude-haiku-5-5` or one of your ChatGPT plan such as `gpt-6-luna`,
-    /// for which this Mac hears and speaks, or one of the OpenAI Realtime API, such as
-    /// `gpt-realtime-2.1`, which does both by itself.
+    /// Claude model such as `claude-haiku-5-5`, a GPT model that your OpenAI API key pays for, such
+    /// as `openai/gpt-6.1-terra`, or one of your ChatGPT plan such as `gpt-6-luna`, for which this
+    /// Mac hears and speaks, or one of the OpenAI Realtime API, such as `gpt-realtime-2.1`, which
+    /// does both by itself.
     #[arg(long)]
     model: Option<String>,
     /// How much a Claude or GPT model thinks before it answers. More is slower [default: low].
@@ -252,7 +253,7 @@ struct StartOptions {
     #[arg(long, default_value_t = 1280)]
     picture_width: u32,
     /// Keychain service that holds the API key, used when ANTHROPIC_API_KEY (OPENAI_API_KEY
-    /// for a realtime model) is not set.
+    /// for an OpenAI model) is not set.
     #[arg(long)]
     keychain_service: Option<String>,
     /// Keychain account that holds the API key.

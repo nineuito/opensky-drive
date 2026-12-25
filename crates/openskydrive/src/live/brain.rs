@@ -13,7 +13,6 @@ use osd_engine::chatgpt::{PlanModel, SignInError};
 use osd_engine::local::{Asides, Engine, Failure, NameNotes, ServiceConfig};
 use osd_engine::manner::SharedManner;
 use osd_engine::protocol::SessionSettings;
-use osd_engine::provider::Provider;
 use osd_engine::realtime::{self, RealtimeConfig, SessionEnd};
 use osd_engine::reply_mode::SharedReplyMode;
 use osd_engine::{EngineError, EngineEvent, EngineInput};
@@ -310,9 +309,11 @@ impl Brains {
 
     /// Has `model` answer, after asking the person for the key it needs if there is none.
     pub fn choose_with_key(&self, mtm: MainThreadMarker, model: &str) {
-        if Kind::of(model) == Kind::Claude && self.accounts.key(Provider::Anthropic).is_err() {
-            let Some(key) = setup::ask_for_key_in_session(mtm, Provider::Anthropic) else { return };
-            self.accounts.use_key(Provider::Anthropic, key);
+        if let Some(provider) = Kind::of(model).key_provider()
+            && self.accounts.key(provider).is_err()
+        {
+            let Some(key) = setup::ask_for_key_in_session(mtm, provider) else { return };
+            self.accounts.use_key(provider, key);
         }
         self.choose(model);
     }
@@ -342,19 +343,26 @@ impl Brains {
             PlanShown::SignedOut
         };
         let answering = self.answering();
-        // A Claude model named when the app was started is offered besides the usual one.
-        let mut claude = vec![brains::CLAUDE.to_owned()];
-        if Kind::of(&answering) == Kind::Claude && answering != brains::CLAUDE {
-            claude.push(answering.clone());
-        }
-        let claude = claude.into_iter().map(|name| ModelShown { title: self.title(&name), name }).collect();
-        BrainsShown { claude, plan, answering }
+        let claude = self.paid_by_use(Kind::Claude, &[brains::CLAUDE], &answering);
+        let openai = self.paid_by_use(Kind::OpenAi, &brains::OF_KEY.map(|(name, _)| name), &answering);
+        BrainsShown { claude, openai, plan, answering }
+    }
+
+    /// The models of a `kind` that an API key pays for: the `usual` ones, and the one that answers
+    /// if another one of them was named when the app was started.
+    fn paid_by_use(&self, kind: Kind, usual: &[&str], answering: &str) -> Vec<ModelShown> {
+        let is_another = Kind::of(answering) == kind && !usual.contains(&answering);
+        let names = usual.iter().copied().chain(is_another.then_some(answering));
+        names.map(|name| ModelShown { name: name.to_owned(), title: self.title(name) }).collect()
     }
 
     /// What the person knows `model` as.
     fn title(&self, model: &str) -> String {
         if model == brains::CLAUDE {
             return brains::CLAUDE_TITLE.to_owned();
+        }
+        if let Some((_, title)) = brains::OF_KEY.iter().find(|(name, _)| *name == model) {
+            return (*title).to_owned();
         }
         let of_plan = self.accounts.chatgpt().models().into_iter().find(|known| known.slug == model);
         of_plan.map_or_else(|| model.to_owned(), |known| known.name)
@@ -371,6 +379,7 @@ fn config(accounts: &Accounts, model: &str, effort: Option<&str>) -> anyhow::Res
 fn memory_config(answering: &ServiceConfig) -> ServiceConfig {
     let model = match Kind::of(&answering.model) {
         Kind::ChatGpt => brains::BESIDE_PLAN,
+        Kind::OpenAi => brains::BESIDE_KEY,
         _ => &answering.model,
     };
     ServiceConfig {
@@ -385,6 +394,7 @@ mod tests {
     use super::*;
     use crate::accounts::tests::accounts;
     use clap::Parser;
+    use osd_engine::local::Access;
 
     const PLAN: &[(&str, &str)] = &[("gpt-6-luna", "GPT-6 Luna"), ("gpt-6.1-terra", "GPT-6.1 Terra")];
 
@@ -452,6 +462,9 @@ mod tests {
         brains.switched("gpt-6.1-terra");
         assert_eq!((memory.get().model(), lessons.get().model()), ("gpt-6-luna", "gpt-6-luna"));
         assert!(!memory.get().is_paid_by_use() && !lessons.get().is_paid_by_use());
+        brains.switched("openai/gpt-6.1-terra");
+        assert_eq!((memory.get().model(), lessons.get().model()), ("gpt-6-luna", "gpt-6-luna"));
+        assert!(memory.get().is_paid_by_use() && lessons.get().is_paid_by_use());
         brains.switched("claude-haiku-5-5");
         assert_eq!(memory.get().model(), "claude-haiku-5-5");
     }
@@ -460,6 +473,7 @@ mod tests {
     fn the_menu_shows_what_there_is_to_choose_from() {
         let shown = brains(&[], &[]).shown();
         assert_eq!(titles(&shown.claude), ["Claude Haiku 5.5"]);
+        assert_eq!(titles(&shown.openai), ["GPT-6.1 Terra (API key)", "GPT-6.2 Sol (API key)"]);
         assert_eq!((shown.plan, &*shown.answering), (PlanShown::SignedOut, "claude-haiku-5-5"));
 
         let shown = brains(&["--model", "gpt-6-luna"], PLAN).shown();
@@ -470,6 +484,26 @@ mod tests {
 
         let shown = brains(&["--model", "claude-sonnet-5-6"], &[]).shown();
         assert_eq!(titles(&shown.claude), ["Claude Haiku 5.5", "claude-sonnet-5-6"]);
+
+        let shown = brains(&["--model", "openai/gpt-6-luna"], &[]).shown();
+        assert_eq!(titles(&shown.claude), ["Claude Haiku 5.5"]);
+        assert_eq!(shown.openai.last().map(|model| &*model.title), Some("openai/gpt-6-luna"));
+    }
+
+    #[test]
+    fn a_model_of_the_plan_and_the_same_one_paid_by_use_are_told_apart() {
+        let brains = brains(&["--model", "gpt-6.1-terra"], PLAN);
+        let chosen = brains.chosen();
+        assert!(matches!(chosen.borrow().access, Access::ChatGptPlan(_)));
+        brains.choose("openai/gpt-6.1-terra");
+        assert!(matches!(chosen.borrow().access, Access::OpenAiKey(_)));
+        let shown = brains.shown();
+        let PlanShown::SignedIn { models, .. } = shown.plan else { panic!("they are signed in") };
+        let all: Vec<_> = shown.claude.iter().chain(&shown.openai).chain(&models).collect();
+        for (index, model) in all.iter().enumerate() {
+            let is_told_apart = |other: &&ModelShown| other.name != model.name && other.title != model.title;
+            assert!(all[index + 1..].iter().all(is_told_apart), "{model:?}");
+        }
     }
 
     #[test]

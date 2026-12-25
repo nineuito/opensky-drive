@@ -37,7 +37,7 @@ remembers, and where you can reach it from.
 | **Languages** | English | Ukrainian, Russian, English, and all three in one sentence. It answers in the one you speak |
 | **Names** | As the cloud hears them | The apps, folders and projects of this Mac are known by their sound, in either alphabet |
 | **On the screen** | A cursor that flies around, and a menu | A bar beside the camera: what it heard, what it does, a button that stops it. The settings have a window |
-| **Who thinks** | OpenAI Realtime, with an API key | Claude with an API key, or GPT as a part of your ChatGPT plan. The original's engine works too |
+| **Who thinks** | OpenAI Realtime, with an API key | Claude or GPT with an API key, or GPT as a part of your ChatGPT plan. The original's engine works too |
 | **Changing the model** | Before the start | In the settings, in the middle of a conversation. The new one takes over the task |
 | **Memory** | One conversation | Months: a journal, sessions and facts in one file on the Mac |
 | **Screens** | The main display | Every display, an iPad over Sidecar included |
@@ -47,7 +47,7 @@ remembers, and where you can reach it from.
 
 That is 27,000 more lines of Rust, 94,000 in all, and three new crates:
 [`osd-speech`](crates/osd-speech), [`osd-memory`](crates/osd-memory) and
-[`osd-remote`](crates/osd-remote). There are 2,504 tests, 352 more than in the original, and none
+[`osd-remote`](crates/osd-remote). There are 2,549 tests, 397 more than in the original, and none
 needs the internet, a permission or a live service. The [changelog](CHANGELOG.md) has every change.
 
 ### It stays out of the way
@@ -179,14 +179,16 @@ The last two are from the original's [full voice demo](assets/demo/openskydrive-
 There are no ready downloads of this version: you build it. You need
 
 - a Mac with Apple silicon on macOS 14 or later: hearing and speaking use its Neural Engine,
-- a ChatGPT Plus or Pro plan, or an [Anthropic API key](https://platform.claude.com/settings/keys)
-  that Claude's answers are billed to, or both,
+- a ChatGPT Plus or Pro plan, an [Anthropic API key](https://platform.claude.com/settings/keys)
+  that Claude's answers are billed to, or an [OpenAI API key](https://platform.openai.com/api-keys)
+  that GPT's are, or more than one of them,
 - the Xcode command line tools (`xcode-select --install`) and [Rust](https://rustup.rs) 1.94.1
   or later. The full Xcode is not needed.
 
 ```bash
-# 1. For Claude, give it your API key: write it after ANTHROPIC_API_KEY= in the new file.
-#    Without a key the app asks who should answer when it is opened.
+# 1. For Claude, give it your API key: write it after ANTHROPIC_API_KEY= in the new file. A key for
+#    GPT goes after OPENAI_API_KEY=. Without the first one the app asks who should answer when it
+#    is opened.
 cp .env.example .env
 
 # 2. Make a signing identity for this Mac, once, and build the app. macOS gives permissions to the
@@ -210,7 +212,7 @@ two and happens again only after an update of macOS. The bar shows how far it is
 you write meanwhile. Later starts take about a second.
 
 `target/OpenSkyDrive.app` opens from Finder and Spotlight too, with the same `.env`. A copy in
-Applications does not see that file: it asks for a Claude key once and keeps it in your Mac's
+Applications does not see that file: it asks for your API key once and keeps it in your Mac's
 keychain, which asks for your password again after a rebuild.
 
 `scripts/bundle.sh` signs the app with the identity that `scripts/signing-identity.sh` made, or
@@ -244,10 +246,10 @@ screen can influence it.
 
 ## Status
 
-Experimental, and made for one person's Mac. Claude, the voice on the Mac and the memory have been
-tried with the real model and made-up data. Signing in to ChatGPT, a used-up plan and the change of
-models have so far been tried only against a stand-in for the service, and the phone's page only in
-browsers on a Mac.
+Experimental, and made for one person's Mac. Claude, GPT with an API key, the voice on the Mac and the
+memory have been tried with the real models and made-up data. Signing in to ChatGPT, a used-up plan
+and the change between Claude and GPT have so far been tried only against a stand-in for the service,
+and the phone's page only in browsers on a Mac.
 
 Next:
 
@@ -262,7 +264,7 @@ Next:
 | `crates/osd-speech` | Hearing and voice on the Mac, and fetching their models | **new** |
 | `crates/osd-memory` | The journal, the sessions and the facts | **new** |
 | `crates/osd-remote` | The phone's page and the way to it | **new** |
-| `crates/osd-engine` | The session with the model: Claude, GPT of a ChatGPT plan, or OpenAI Realtime | extended |
+| `crates/osd-engine` | The session with the model: Claude, GPT, or OpenAI Realtime | extended |
 | `crates/osd-command` | The command language: types and parser | extended |
 | `crates/osd-input` | Carries out input commands as macOS events; watches for your own key presses | extended |
 | `crates/osd-capture` | Screen pictures through ScreenCaptureKit | extended |

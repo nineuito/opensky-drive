@@ -1,12 +1,22 @@
 //! The companies whose models can run a session, and what differs between them for the app.
 
+/// How the name of a GPT model begins that is paid for by use, with an OpenAI API key. Without it
+/// the name means the same model as a part of a ChatGPT plan.
+pub const BY_KEY: &str = "openai/";
+
+/// What its service calls `model`.
+pub fn name_at_service(model: &str) -> &str {
+    model.strip_prefix(BY_KEY).unwrap_or(model)
+}
+
 /// The company behind a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
     /// Claude. It is given the person's words as text and answers with text: hearing and
     /// speaking happen on this Mac.
     Anthropic,
-    /// A model of the OpenAI Realtime API, which hears and speaks by itself.
+    /// A GPT model, which gets and gives text as Claude does, or one of the Realtime API, which
+    /// hears and speaks by itself.
     OpenAi,
 }
 
@@ -51,15 +61,22 @@ impl Provider {
 
 #[cfg(test)]
 mod tests {
-    use super::Provider;
+    use super::{Provider, name_at_service};
 
     #[test]
     fn the_company_is_known_by_the_name_of_the_model() {
         for model in ["claude-haiku-5-5", " claude-sonnet-5-6"] {
             assert_eq!(Provider::of(model), Provider::Anthropic, "{model}");
         }
-        for model in ["gpt-realtime-2.1", "gpt-6-luna", ""] {
+        for model in ["gpt-realtime-2.1", "gpt-6-luna", "openai/gpt-6.1-terra", ""] {
             assert_eq!(Provider::of(model), Provider::OpenAi, "{model}");
         }
+    }
+
+    #[test]
+    fn a_service_knows_its_models_without_what_says_how_they_are_paid_for() {
+        assert_eq!(name_at_service("openai/gpt-6.1-terra"), "gpt-6.1-terra");
+        assert_eq!(name_at_service("gpt-6.1-terra"), "gpt-6.1-terra");
+        assert_eq!(name_at_service("claude-haiku-5-5"), "claude-haiku-5-5");
     }
 }

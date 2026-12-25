@@ -1,6 +1,7 @@
 //! The `settings-demo` subcommand: shows the settings window with made-up choices, without a
 //! session. Nothing that is chosen in it is kept.
 
+use crate::brains::{CLAUDE, CLAUDE_TITLE, OF_KEY};
 use crate::settings_window;
 use crate::status_item::{
     Actions, BrainActions, BrainsShown, MemoryActions, ModelShown, PhoneActions, PlanShown, TaskShown,
@@ -89,9 +90,10 @@ fn made_up_actions() -> Actions {
         on_asks_first: Box::new(|is_on| eprintln!("asks first {is_on}")),
         brains: Some(BrainActions {
             shown: Box::new(move || BrainsShown {
-                claude: vec![model("claude-haiku-5-5", "Claude Haiku 5.5")],
+                claude: vec![model(CLAUDE, CLAUDE_TITLE)],
+                openai: OF_KEY.map(|(name, title)| model(name, title)).to_vec(),
                 plan: PlanShown::SignedOut,
-                answering: "claude-haiku-5-5".to_owned(),
+                answering: CLAUDE.to_owned(),
             }),
             on_choose: Box::new(|name| eprintln!("model {name}")),
             on_sign_in: Box::new(|| eprintln!("sign in")),

@@ -2,8 +2,10 @@
 //! come from threads that wait for the answer.
 
 use super::service::{Access, ServiceConfig};
+use crate::chatgpt::{Entry, Site};
 use crate::cost::Usage;
 use crate::locate::LocateError;
+use crate::provider::name_at_service;
 use crate::{EngineError, chatgpt, claude};
 use serde_json::Value;
 
@@ -26,7 +28,7 @@ pub struct Question {
 pub enum Asides {
     /// A Claude model.
     Claude(claude::Asides),
-    /// A model of the person's ChatGPT plan.
+    /// A GPT model.
     ChatGpt(chatgpt::Asides),
 }
 
@@ -40,7 +42,11 @@ impl Asides {
         Ok(match access {
             Access::AnthropicKey(key) => Self::Claude(claude::Asides::new(key, model, effort)?),
             Access::ChatGptPlan(account) => {
-                Self::ChatGpt(chatgpt::Asides::new(account.clone(), model, effort))
+                Self::ChatGpt(chatgpt::Asides::new(Entry::Plan(account.clone()), model, effort))
+            }
+            Access::OpenAiKey(key) => {
+                let entry = Entry::Key(key.clone(), Site::default());
+                Self::ChatGpt(chatgpt::Asides::new(entry, name_at_service(model), effort))
             }
         })
     }
@@ -55,7 +61,10 @@ impl Asides {
 
     /// True when each question costs money, and not a part of the person's ChatGPT plan.
     pub fn is_paid_by_use(&self) -> bool {
-        matches!(self, Self::Claude(_))
+        match self {
+            Self::Claude(_) => true,
+            Self::ChatGpt(asides) => asides.is_paid_by_use(),
+        }
     }
 
     /// Asks `question` and waits for the answer. Each piece of it goes to `on_text` as it

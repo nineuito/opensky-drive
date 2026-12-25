@@ -19,7 +19,8 @@ Everything about using OpenSky Drive. What it is and how to install it is in the
 scripts/osd start                               # talk to it
 scripts/osd start --say "Open Safari"           # type the first request instead of saying it
 scripts/osd start --no-audio --say "Circle the Apple menu" --exit-when-idle
-scripts/osd start --model gpt-6.1-terra         # let this model answer, this time
+scripts/osd start --model gpt-6.1-terra         # let this model of your plan answer, this time
+scripts/osd start --model openai/gpt-6.1-terra  # the same one, paid for with your OpenAI API key
 scripts/osd start --model gpt-realtime-2.1      # the original's engine, with an OpenAI key
 
 scripts/osd logs                                # what was said and done in the last session
@@ -136,11 +137,11 @@ name nowhere on the Mac, such as a client or a colleague, belongs in **Names it 
 Hearing, voice and memory are the app's own and stay as they are. The model that thinks is chosen in
 the settings, or under **Brain** in the menu:
 
-| | Claude | GPT |
-|---|---|---|
-| **Models** | Haiku 5.5 | Those your plan has, such as GPT-6 Luna and GPT-6.1 Terra |
-| **What it needs** | Your Anthropic API key | Your ChatGPT plan. **Continue with ChatGPT** opens your browser, where you allow it |
-| **What it costs** | A little for each answer. The settings add it up, and `scripts/osd logs` has it for each request | Nothing more. It counts toward the limits of the plan |
+| | Claude | GPT, with an API key | GPT, with your ChatGPT plan |
+|---|---|---|---|
+| **Models** | Haiku 5.5 | GPT-6.1 Terra and GPT-6.2 Sol. `--model openai/NAME` takes any other | Those your plan has, such as GPT-6 Luna and GPT-6.1 Terra |
+| **What it needs** | Your Anthropic API key | Your OpenAI API key | Your plan. **Continue with ChatGPT** opens your browser, where you allow it |
+| **What it costs** | A little for each answer. The settings add it up, and `scripts/osd logs` has it for each request | The same, at higher prices: a token costs up to 10 times as much with Terra as with Haiku, and up to 20 times with Sol | Nothing more. It counts toward the limits of the plan |
 
 The model you choose gets ready while the one before goes on, and then takes over the conversation
 and the task. It also answers after the next start. **Manage Usage** opens ChatGPT's settings,
@@ -227,7 +228,7 @@ Coordinates are pixels in the picture of the display in use, origin at the top l
 | System Settings has no list called Accessibility | macOS 27.2 calls it **Device Control and Data Access**. The dialogs and `scripts/osd doctor` use the name that your macOS shows. **System Audio Recording Only** is another list, which the app does not need |
 | `doctor` says a permission is missing after you granted it | Quit and reopen the terminal; if you rebuilt with an ad hoc signature, grant it again |
 | The assistant interrupts itself | `scripts/osd audio-check`; lower the volume, use headphones, or pass `--no-echo-cancellation` |
-| "no Anthropic API key" | Write it into `.env`, or open the app and paste it (or `scripts/osd setup`), or choose GPT there |
+| "no Anthropic API key" or "no OpenAI API key" | Write it into `.env`, or open the app and paste it (or `scripts/osd setup`), or choose another model there |
 | The ChatGPT plan is used up, though ChatGPT itself still works | The part of it that OpenSkyDrive may use is capped: **Brain => Manage Usage** |
 | "Getting ready to hear you" stays for long | At the first start and after its own updates macOS prepares the models, which takes a minute or two. When that happens at every start, the disk is nearly full and macOS throws the result away: free some space |
 | It hears the wrong words | `scripts/osd logs` shows what it heard; a closer or better microphone helps most |

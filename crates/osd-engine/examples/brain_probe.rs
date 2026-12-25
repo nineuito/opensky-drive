@@ -2,7 +2,8 @@
 //! Nothing is carried out: every call is reported as done.
 //!
 //! Usage: `ANTHROPIC_API_KEY=... cargo run --release --example brain_probe -- "REQUEST" "REQUEST"`.
-//! `OSD_PROBE_MODEL` and `OSD_PROBE_EFFORT` name the model and its effort, and
+//! `OSD_PROBE_MODEL` and `OSD_PROBE_EFFORT` name the model and its effort (a model such as
+//! `openai/gpt-6.1-terra` is asked with the key in `OPENAI_API_KEY`), and
 //! `OSD_PROBE_PICTURE` a JPEG of a screen, 1280 pixels wide, to show with each request.
 //! `OSD_PROBE_CHATGPT`, the file in which the app keeps the sign-in to ChatGPT, asks a model of
 //! that plan instead of one that is paid for with the key.
@@ -14,6 +15,7 @@ use osd_engine::cost::{Meter, Usage};
 use osd_engine::local::{Access, Engine, NameNotes, STANDARD_VOICE, ServiceConfig, instructions};
 use osd_engine::manner::SharedManner;
 use osd_engine::protocol::SessionSettings;
+use osd_engine::provider::BY_KEY;
 use osd_engine::realtime::ApiKey;
 use osd_engine::reply_mode::{ReplyMode, SharedReplyMode};
 use osd_engine::{EngineEvent, EngineInput, Preparation};
@@ -200,15 +202,19 @@ async fn listen(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let setting = |name: &str, usual: &str| std::env::var(name).unwrap_or_else(|_| usual.to_owned());
+    let model = setting("OSD_PROBE_MODEL", "claude-haiku-5-5");
     let config = ServiceConfig {
         access: match std::env::var_os("OSD_PROBE_CHATGPT").map(PathBuf::from) {
             Some(file) => {
                 let kept = std::fs::read_to_string(&file)?;
                 Access::ChatGptPlan(Account::new(Some(&kept), move |text| std::fs::write(&file, text)))
             }
+            None if model.starts_with(BY_KEY) => {
+                Access::OpenAiKey(ApiKey::new(&std::env::var("OPENAI_API_KEY")?))
+            }
             None => Access::AnthropicKey(ApiKey::new(&std::env::var("ANTHROPIC_API_KEY")?)),
         },
-        model: setting("OSD_PROBE_MODEL", "claude-haiku-5-5"),
+        model,
         effort: setting("OSD_PROBE_EFFORT", "low"),
     };
     let speech = std::env::var_os("OSD_PROBE_SPEECH").map(PathBuf::from);

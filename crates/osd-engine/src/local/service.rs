@@ -1,9 +1,10 @@
 //! The model that answers, whichever company runs it.
 
 use super::conversation::Request;
-use crate::chatgpt::{self, Account};
+use crate::chatgpt::{self, Account, Entry, Site};
 use crate::claude;
 use crate::protocol::SessionSettings;
+use crate::provider::name_at_service;
 use crate::realtime::ApiKey;
 use anthropic::types::beta::messages::BetaMessageStreamEvent;
 use std::time::Duration;
@@ -67,6 +68,8 @@ pub enum Access {
     AnthropicKey(ApiKey),
     /// GPT models, as a part of the person's ChatGPT plan.
     ChatGptPlan(Account),
+    /// GPT models, paid for by use through the person's OpenAI API key.
+    OpenAiKey(ApiKey),
 }
 
 /// What is asked, and how.
@@ -74,7 +77,8 @@ pub enum Access {
 pub struct ServiceConfig {
     /// What lets requests in.
     pub access: Access,
-    /// The model to use, such as `claude-haiku-5-5`.
+    /// The model to use, such as `claude-haiku-5-5` or, with an OpenAI API key,
+    /// `openai/gpt-6.1-terra`.
     pub model: String,
     /// How much the model thinks before it writes, such as `low`.
     pub effort: String,
@@ -106,7 +110,11 @@ impl Service {
         Ok(match access {
             Access::AnthropicKey(key) => Self::Claude(claude::Service::new(key, model, effort, settings)?),
             Access::ChatGptPlan(account) => {
-                Self::ChatGpt(chatgpt::Service::new(account.clone(), model, effort, settings))
+                Self::ChatGpt(chatgpt::Service::new(Entry::Plan(account.clone()), model, effort, settings))
+            }
+            Access::OpenAiKey(key) => {
+                let entry = Entry::Key(key.clone(), Site::default());
+                Self::ChatGpt(chatgpt::Service::new(entry, name_at_service(model), effort, settings))
             }
         })
     }

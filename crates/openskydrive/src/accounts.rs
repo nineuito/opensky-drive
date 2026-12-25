@@ -20,6 +20,8 @@ pub struct Accounts {
     /// The keychain item the person named for the key.
     keychain_service: Option<String>,
     keychain_account: Option<String>,
+    /// Whose key is in it: that of the model the app was started with.
+    keychain_provider: Provider,
     /// The keys found so far. The keychain can ask the person each time one is read.
     keys: Mutex<Vec<(Provider, ApiKey)>>,
 }
@@ -32,6 +34,7 @@ impl Accounts {
             env_file: env_file.map(Path::to_owned),
             keychain_service: options.keychain_service.clone(),
             keychain_account: options.keychain_account.clone(),
+            keychain_provider: options.kind().key_provider().unwrap_or(Provider::Anthropic),
             keys: Mutex::default(),
         }
     }
@@ -67,14 +70,17 @@ impl Accounts {
     /// # Errors
     /// Returns an error that says what to do when it is missing.
     pub fn access(&self, model: &str) -> anyhow::Result<Access> {
-        if Kind::of(model) == Kind::Claude {
-            return Ok(Access::AnthropicKey(self.key(Provider::Anthropic)?));
+        match Kind::of(model) {
+            Kind::Claude => Ok(Access::AnthropicKey(self.key(Provider::Anthropic)?)),
+            Kind::OpenAi => Ok(Access::OpenAiKey(self.key(Provider::OpenAi)?)),
+            Kind::ChatGpt | Kind::Realtime => {
+                anyhow::ensure!(
+                    self.chatgpt.is_signed_in(),
+                    "{model} answers as a part of a ChatGPT plan: run `openskydrive sign-in`, or open the OpenSkyDrive app to sign in"
+                );
+                Ok(Access::ChatGptPlan(self.chatgpt.clone()))
+            }
         }
-        anyhow::ensure!(
-            self.chatgpt.is_signed_in(),
-            "{model} answers as a part of a ChatGPT plan: run `openskydrive sign-in`, or open the OpenSkyDrive app to sign in"
-        );
-        Ok(Access::ChatGptPlan(self.chatgpt.clone()))
     }
 
     /// Reads the API key for `provider`. The environment comes first, then the `.env` file of the
@@ -93,15 +99,18 @@ impl Accounts {
         if let Some(key) = std::env::var(variable).ok().filter(is_key).or_else(in_env_file) {
             return Ok(ApiKey::new(&key));
         }
-        let is_item_named = self.keychain_service.is_some() || self.keychain_account.is_some();
-        if !is_item_named && let Some(key) = key_store::load(provider) {
+        let named = self.named_item(provider);
+        if named.is_none()
+            && let Some(key) = key_store::load(provider)
+        {
             return Ok(ApiKey::new(&key));
         }
-        let service = self.keychain_service.as_deref().unwrap_or(match provider {
+        let (service, account) = named.unwrap_or_default();
+        let service = service.unwrap_or(match provider {
             Provider::Anthropic => "openskydrive.anthropic",
             Provider::OpenAi => "openskydrive.openai",
         });
-        let account = self.keychain_account.as_deref().unwrap_or("default");
+        let account = account.unwrap_or("default");
         let output = Command::new("/usr/bin/security")
             .args(["find-generic-password", "-s", service, "-a", account, "-w"])
             .output()
@@ -115,13 +124,21 @@ impl Accounts {
         }
         Ok(key)
     }
+
+    /// The service and the account of the keychain item the person named for `provider`'s key.
+    /// The one for another company's key is not read, which would send that key to `provider`.
+    fn named_item(&self, provider: Provider) -> Option<(Option<&str>, Option<&str>)> {
+        let item = (self.keychain_service.as_deref(), self.keychain_account.as_deref());
+        (provider == self.keychain_provider && item != (None, None)).then_some(item)
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
-    /// Accounts with a Claude key, and with a ChatGPT plan that has `models` when there are any.
+    /// Accounts with an API key of each company, and with a ChatGPT plan that has `models` when there
+    /// are any.
     pub(crate) fn accounts(models: &[(&str, &str)]) -> Accounts {
         let listed: Vec<_> =
             models.iter().map(|(slug, name)| serde_json::json!({ "slug": slug, "name": name })).collect();
@@ -139,7 +156,11 @@ pub(crate) mod tests {
             env_file: None,
             keychain_service: None,
             keychain_account: None,
-            keys: Mutex::new(vec![(Provider::Anthropic, ApiKey::new("sk-ant-test"))]),
+            keychain_provider: Provider::Anthropic,
+            keys: Mutex::new(vec![
+                (Provider::Anthropic, ApiKey::new("sk-ant-test")),
+                (Provider::OpenAi, ApiKey::new("sk-test")),
+            ]),
         }
     }
 
@@ -147,10 +168,18 @@ pub(crate) mod tests {
     fn each_model_is_let_in_by_what_it_needs() {
         let signed_out = accounts(&[]);
         assert!(matches!(signed_out.access("claude-haiku-5-5"), Ok(Access::AnthropicKey(_))));
+        assert!(matches!(signed_out.access("openai/gpt-6-luna"), Ok(Access::OpenAiKey(_))));
         let refusal = signed_out.access("gpt-6-luna").expect_err("nobody is signed in").to_string();
         assert!(refusal.contains("openskydrive sign-in"), "{refusal}");
         let signed_in = accounts(&[("gpt-6-luna", "GPT-6 Luna")]);
         assert!(matches!(signed_in.access("gpt-6-luna"), Ok(Access::ChatGptPlan(_))));
+    }
+
+    #[test]
+    fn a_keychain_item_named_for_one_company_is_not_read_for_the_other() {
+        let accounts = Accounts { keychain_service: Some("mine".to_owned()), ..accounts(&[]) };
+        assert_eq!(accounts.named_item(Provider::Anthropic), Some((Some("mine"), None)));
+        assert_eq!(accounts.named_item(Provider::OpenAi), None);
     }
 
     #[test]

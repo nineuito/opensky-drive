@@ -1,11 +1,12 @@
-//! The requests to a model of the person's ChatGPT plan.
+//! The requests to a GPT model through OpenAI's Responses API.
 //!
 //! They all go over one connection. As long as it is open the service remembers the last response
 //! on each of its lanes, so a request says only what is new since the response it goes on from.
 //! Nothing can be called off there: a reply nobody wants any more is written to its end, and the
 //! next request takes another lane.
 
-use super::account::{Account, AccountError};
+use super::account::AccountError;
+use super::entry::Entry;
 use super::translation::{Translator, failure, items, preamble};
 use crate::local::{Event, Failure, Kept, Reading, Request};
 use crate::protocol::{SessionSettings, own_tools};
@@ -44,10 +45,12 @@ const INSTRUCTIONS_LANE: &str = "instructions";
 const MOST_LANES: usize = 31;
 /// What the service files its copies of the instructions under.
 const CACHE_KEY: &str = "openskydrive";
+/// The status with which the service does not accept a token.
+const UNAUTHORIZED: u16 = 401;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// The way to one model of the plan, with the instructions and tools it always gets.
+/// The way to one model, with the instructions and tools it always gets.
 #[derive(Debug, Clone)]
 pub struct Service {
     orders: UnboundedSender<Order>,
@@ -77,11 +80,11 @@ impl Service {
         Kept { conversation: Duration::from_mins(25), instructions: None, connection: Duration::ZERO };
 
     /// Gets ready to ask `model`. Nothing is sent yet. Must be called from asynchronous code.
-    pub fn new(account: Account, model: &str, effort: &str, settings: &SessionSettings) -> Self {
+    pub fn new(entry: Entry, model: &str, effort: &str, settings: &SessionSettings) -> Self {
         let tools: Vec<_> = own_tools().into_iter().chain(settings.tools.iter().cloned()).collect();
         let line = Line {
-            address: format!("ws{}/responses", account.site().api.trim_start_matches("http")),
-            account,
+            address: format!("ws{}/responses", entry.api().trim_start_matches("http")),
+            entry,
             base: json!({
                 "type": "response.create",
                 "model": model,
@@ -100,7 +103,7 @@ impl Service {
     }
 
     /// Has the service read the instructions and the tools, so that the first reply does not
-    /// wait for that, and finds out on the way whether the plan may be used.
+    /// wait for that, and finds out on the way whether requests are let in.
     pub async fn warm_up(&self) -> Result<(), Failure> {
         let (done, outcome) = oneshot::channel();
         self.order(Order::GetReady(Some(done)));
@@ -134,7 +137,7 @@ impl Service {
 
 /// The task that owns the connection.
 struct Line {
-    account: Account,
+    entry: Entry,
     address: String,
     /// What every request says.
     base: Value,
@@ -244,12 +247,12 @@ impl Line {
     }
 
     async fn dial(&self) -> Result<Socket, Failure> {
-        let token = token(&self.account).await?;
-        match open(&self.address, &token).await {
+        let token = token(&self.entry).await?;
+        match open(&self.entry, &self.address, &token).await {
             Err(Failure::SignedOut) => {
-                self.account.distrust(&token);
-                let token = self::token(&self.account).await?;
-                open(&self.address, &token).await
+                self.entry.distrust(&token);
+                let token = self::token(&self.entry).await?;
+                open(&self.entry, &self.address, &token).await
             }
             socket => socket,
         }
@@ -354,7 +357,7 @@ impl Line {
 
     /// Leaves the connection behind and tells all who waited for something on it.
     fn give_up(&mut self, failure: &Failure) {
-        tracing::debug!(%failure, "the connection to ChatGPT is given up");
+        tracing::debug!(%failure, "the connection to OpenAI is given up");
         self.report(&Err(failure.clone()));
         let written = self.connection.take().into_iter().flat_map(|connection| connection.lanes);
         let readers = written.filter_map(|lane| lane.writing).map(|writing| writing.reader);
@@ -489,9 +492,9 @@ fn tell(reader: &UnboundedSender<Event>, event: Event) {
 }
 
 /// A token that lets requests in.
-async fn token(account: &Account) -> Result<ApiKey, Failure> {
-    let account = account.clone();
-    let token = tokio::task::spawn_blocking(move || account.access_token()).await;
+async fn token(entry: &Entry) -> Result<ApiKey, Failure> {
+    let entry = entry.clone();
+    let token = tokio::task::spawn_blocking(move || entry.token()).await;
     token.map_err(|error| Failure::Passing(error.to_string()))?.map_err(|error| match error {
         AccountError::SignedOut => Failure::SignedOut,
         AccountError::Unreachable(reason) => Failure::NoConnection(reason),
@@ -499,36 +502,44 @@ async fn token(account: &Account) -> Result<ApiKey, Failure> {
     })
 }
 
-/// Opens a connection. [`Failure::SignedOut`] means that `token` is not accepted.
-async fn open(address: &str, token: &ApiKey) -> Result<Socket, Failure> {
+/// Opens a connection with the `token` of `entry`. [`Failure::SignedOut`] means that the one of a
+/// plan is not accepted.
+async fn open(entry: &Entry, address: &str, token: &ApiKey) -> Result<Socket, Failure> {
     let mut request =
         address.into_client_request().map_err(|error| Failure::Other(format!("no address: {error}")))?;
-    let mut bearer =
-        HeaderValue::from_str(&format!("Bearer {}", token.expose())).map_err(|_| Failure::SignedOut)?;
+    let mut bearer = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
+        .map_err(|_| refusal(entry, UNAUTHORIZED, None))?;
     bearer.set_sensitive(true);
     request.headers_mut().insert(AUTHORIZATION, bearer);
     // TLS needs one process-wide crypto provider. Installing it twice is harmless.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     match timeout(CONNECT_TIMEOUT, connect_async_with_config(request, None, true)).await {
         Ok(Ok((socket, _))) => Ok(socket),
-        Ok(Err(WsError::Http(answer))) => Err(refusal(answer.status().as_u16(), answer.body().as_deref())),
+        Ok(Err(WsError::Http(answer))) => {
+            Err(refusal(entry, answer.status().as_u16(), answer.body().as_deref()))
+        }
         Ok(Err(error)) => Err(broken(&error)),
         Err(_) => Err(Failure::NoConnection("it took too long".to_owned())),
     }
 }
 
-/// Why the service did not open a connection.
-fn refusal(status: u16, body: Option<&[u8]>) -> Failure {
+/// Why the service did not open a connection for `entry`.
+fn refusal(entry: &Entry, status: u16, body: Option<&[u8]>) -> Failure {
     let body: Value = body.and_then(|body| serde_json::from_slice(body).ok()).unwrap_or_default();
-    match (status, failure(&body["error"])) {
-        (_, known @ (Failure::PlanUsedUp | Failure::PlanRefused(_))) => known,
-        (401, _) => Failure::SignedOut,
-        (403, _) => {
+    match (entry, status, failure(&body["error"])) {
+        (_, _, known @ (Failure::PlanUsedUp | Failure::PlanRefused(_) | Failure::OutOfCredit)) => known,
+        (Entry::Plan(_), UNAUTHORIZED, _) => Failure::SignedOut,
+        (Entry::Key(..), UNAUTHORIZED, _) => Failure::InvalidKey,
+        (Entry::Plan(_), 403, _) => {
             let detail = body["detail"].as_str().unwrap_or("it was not allowed");
             Failure::PlanRefused(detail.chars().take(300).collect())
         }
+        (Entry::Key(..), 403, _) => {
+            let reason = body["error"]["message"].as_str().unwrap_or("the service does not allow it");
+            Failure::Other(reason.chars().take(300).collect())
+        }
         // The body is only there if it came along with the head, and this is what the status is for.
-        (429, _) if body["error"].is_null() => Failure::PlanUsedUp,
+        (Entry::Plan(_), 429, _) if body["error"].is_null() => Failure::PlanUsedUp,
         _ => Failure::Passing(format!("the service answered {status}")),
     }
 }
@@ -543,12 +554,13 @@ fn broken(error: &WsError) -> Failure {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{INSTRUCTIONS_LANE, Service, refusal};
+    use super::{Entry, INSTRUCTIONS_LANE, Service, refusal};
     use crate::chatgpt::account::tests::signed_in;
     use crate::chatgpt::pretended;
     use crate::chatgpt::site::Site;
     use crate::local::{Failure, Reading, Request};
     use crate::protocol::SessionSettings;
+    use crate::realtime::ApiKey;
     use anthropic::types::beta::messages::{
         BetaContentBlockDelta, BetaMessageParam, BetaMessageStreamEvent, BetaMessageThreadParam,
     };
@@ -651,13 +663,17 @@ pub(crate) mod tests {
     }
 
     fn service(site: Site) -> Service {
+        service_through(Entry::Plan(signed_in(site, 3600).0))
+    }
+
+    fn service_through(entry: Entry) -> Service {
         let settings = SessionSettings {
             instructions: "Help the person.".to_owned(),
             voice: "F1".to_owned(),
             is_text_only: false,
             tools: Vec::new(),
         };
-        Service::new(signed_in(site, 3600).0, "gpt-6-luna", "low", &settings)
+        Service::new(entry, "gpt-6-luna", "low", &settings)
     }
 
     fn whole(text: &str) -> Request {
@@ -786,6 +802,34 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn an_api_key_lets_requests_in_as_it_is() {
+        let (site, asked) = pretend(&["sk-test"], |_, _| Answer::Text("Так.")).await;
+        let service = service_through(Entry::Key(ApiKey::new("sk-test"), site));
+        service.warm_up().await.expect("the key is accepted");
+        let (_, text) = read(service.ask(&whole("Привіт"))).await.expect("a reply");
+        assert_eq!(text, "Так.");
+        assert_eq!(held(&asked)[1]["model"], "gpt-6-luna");
+    }
+
+    #[tokio::test]
+    async fn an_api_key_that_is_not_accepted_is_told_at_once() {
+        for key in ["sk-revoked", "sk-é"] {
+            let (site, asked) = pretend(&["sk-test"], |_, _| Answer::Text("Так.")).await;
+            let service = service_through(Entry::Key(ApiKey::new(key), site));
+            assert_eq!(service.warm_up().await, Err(Failure::InvalidKey), "{key}");
+            assert!(held(&asked).is_empty(), "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_without_credit_is_told_at_once() {
+        let (site, _) = pretend(&["sk-test"], |_, _| Answer::Error("credit_balance_exhausted")).await;
+        let service = service_through(Entry::Key(ApiKey::new("sk-test"), site));
+        assert_eq!(service.warm_up().await, Err(Failure::OutOfCredit));
+        assert_eq!(read(service.ask(&whole("Привіт"))).await, Err(Failure::OutOfCredit));
+    }
+
+    #[tokio::test]
     async fn a_plan_that_is_used_up_is_told_at_once() {
         let used_up = "subscription_sharing_usage_limit_exceeded";
         let (site, _) = pretend(&["token_1"], move |_, _| Answer::Error(used_up)).await;
@@ -809,12 +853,30 @@ pub(crate) mod tests {
 
     #[test]
     fn a_refused_connection_says_why() {
-        assert_eq!(refusal(401, None), Failure::SignedOut);
-        assert_eq!(refusal(429, None), Failure::PlanUsedUp);
+        let plan = Entry::Plan(signed_in(Site::default(), 3600).0);
+        assert_eq!(refusal(&plan, 401, None), Failure::SignedOut);
+        assert_eq!(refusal(&plan, 429, None), Failure::PlanUsedUp);
         let detail = Some(&br#"{"detail":"not in this country"}"#[..]);
-        assert_eq!(refusal(403, detail), Failure::PlanRefused("not in this country".to_owned()));
+        assert_eq!(refusal(&plan, 403, detail), Failure::PlanRefused("not in this country".to_owned()));
         let code = Some(&br#"{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}"#[..]);
-        assert_eq!(refusal(429, code), Failure::PlanUsedUp);
-        assert_eq!(refusal(503, None), Failure::Passing("the service answered 503".to_owned()));
+        assert_eq!(refusal(&plan, 429, code), Failure::PlanUsedUp);
+        assert_eq!(refusal(&plan, 503, None), Failure::Passing("the service answered 503".to_owned()));
+    }
+
+    #[test]
+    fn a_connection_refused_to_an_api_key_never_speaks_of_a_plan() {
+        let key = Entry::Key(ApiKey::new("sk-test"), Site::default());
+        let wrong = Some(&br#"{"error":{"code":"invalid_api_key","message":"Incorrect API key"}}"#[..]);
+        assert_eq!(refusal(&key, 401, wrong), Failure::InvalidKey);
+        assert_eq!(refusal(&key, 401, None), Failure::InvalidKey);
+        let country = Some(&br#"{"error":{"message":"Country not supported"}}"#[..]);
+        assert_eq!(refusal(&key, 403, country), Failure::Other("Country not supported".to_owned()));
+        assert_eq!(refusal(&key, 403, None), Failure::Other("the service does not allow it".to_owned()));
+        let empty = Some(&br#"{"error":{"code":"credit_balance_exhausted"}}"#[..]);
+        assert_eq!(refusal(&key, 429, empty), Failure::OutOfCredit);
+        for body in [None, Some(&br#"{"error":{"code":"rate_limit_exceeded"}}"#[..])] {
+            let busy = refusal(&key, 429, body);
+            assert_eq!(busy, Failure::Passing("the service answered 429".to_owned()));
+        }
     }
 }

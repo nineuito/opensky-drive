@@ -49,6 +49,11 @@ the version and date.
   the task waits and the app offers Claude, which takes up what was asked last. `sign-in` and
   `sign-out` do the same from the command line, `--model` names a model for one session, and
   `doctor` says who answers and what is missing.
+- **GPT with an OpenAI API key, paid for by use:** GPT-6.1 Terra and GPT-6.2 Sol can be chosen beside
+  Claude and the models of a ChatGPT plan, in the settings, under **Brain** and at the first start,
+  and `--model openai/NAME` takes any other GPT model. The key comes from the `.env` file,
+  `OPENAI_API_KEY` or the keychain. What each answer cost is added up, and the memory and the lessons
+  are left to GPT-6 Luna, which costs a tenth of Terra.
 - **The speech models fetch themselves:** the first start gets them from Hugging Face (772 MB, in
   a fixed version, each file compared with its checksum) and goes on where it was after a broken
   connection. The bar shows how far that is and when the Mac is ready to hear, and written requests

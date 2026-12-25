@@ -1,6 +1,7 @@
-//! Questions to a model of the plan apart from the conversation.
+//! Questions to a GPT model apart from the conversation.
 
-use super::account::{Account, AccountError};
+use super::account::AccountError;
+use super::entry::Entry;
 use super::translation::{picture_part, text_part};
 use crate::cost::{TextUsage, Usage};
 use crate::local::Question;
@@ -13,7 +14,7 @@ use serde_json::{Value, json};
 /// connections.
 #[derive(Debug, Clone)]
 pub struct Asides {
-    account: Account,
+    entry: Entry,
     client: LocateClient,
     model: String,
     effort: String,
@@ -21,13 +22,18 @@ pub struct Asides {
 
 impl Asides {
     /// Gets ready to ask `model`. Nothing is sent yet.
-    pub fn new(account: Account, model: &str, effort: &str) -> Self {
-        Self { account, client: LocateClient::new(), model: model.to_owned(), effort: effort.to_owned() }
+    pub(crate) fn new(entry: Entry, model: &str, effort: &str) -> Self {
+        Self { entry, client: LocateClient::new(), model: model.to_owned(), effort: effort.to_owned() }
     }
 
     /// The model that is asked.
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// True when each question costs money, and not a part of the person's ChatGPT plan.
+    pub fn is_paid_by_use(&self) -> bool {
+        self.entry.is_paid_by_use()
     }
 
     /// Asks `question` and waits for the answer. Each piece of it goes to `on_text` as it
@@ -42,7 +48,7 @@ impl Asides {
         on_text: &mut dyn FnMut(&str),
         on_usage: &dyn Fn(&Usage),
     ) -> Result<String, LocateError> {
-        let token = self.account.access_token().map_err(|error| match error {
+        let token = self.entry.token().map_err(|error| match error {
             AccountError::Unreachable(reason) => LocateError::Network(reason),
             AccountError::SignedOut | AccountError::Refused(_) => {
                 LocateError::Refused(401, error.to_string())
@@ -51,7 +57,7 @@ impl Asides {
         let on_usage = |usage: &TextUsage| on_usage(&Usage::Text(*usage));
         let answer = self.client.respond_streaming(&token, self.request(question), on_text, &on_usage);
         if matches!(answer, Err(LocateError::Refused(401, _))) {
-            self.account.distrust(&token);
+            self.entry.distrust(&token);
         }
         answer.map(|answer| output_text(&answer))
     }
@@ -78,14 +84,14 @@ impl Asides {
 
 #[cfg(test)]
 mod tests {
-    use super::Asides;
+    use super::{Asides, Entry};
     use crate::chatgpt::Account;
     use crate::local::Question;
     use crate::locate::LocateError;
     use serde_json::json;
 
     fn asides() -> Asides {
-        Asides::new(Account::new(None, |_| Ok(())), "gpt-6-luna", "low")
+        Asides::new(Entry::Plan(Account::new(None, |_| Ok(()))), "gpt-6-luna", "low")
     }
 
     #[test]

@@ -4,6 +4,7 @@
 
 use crate::settings;
 use osd_engine::chatgpt::PlanModel;
+use osd_engine::provider::{BY_KEY, Provider};
 
 /// The Claude model that is offered. It answers until another one is chosen.
 pub const CLAUDE: &str = "claude-haiku-5-5";
@@ -14,6 +15,12 @@ pub const OF_PLAN: &str = "gpt-6-luna";
 /// The model of a ChatGPT plan that is asked apart from the conversation, where nobody would
 /// notice a better one.
 pub const BESIDE_PLAN: &str = "gpt-6-luna";
+/// The GPT models that are offered for an OpenAI API key, and what the person knows them as. The
+/// first one answers until another one is chosen.
+pub const OF_KEY: [(&str, &str); 2] =
+    [("openai/gpt-6.1-terra", "GPT-6.1 Terra (API key)"), ("openai/gpt-6.2-sol", "GPT-6.2 Sol (API key)")];
+/// As [`BESIDE_PLAN`], for an OpenAI API key.
+pub const BESIDE_KEY: &str = "openai/gpt-6-luna";
 
 /// How much a model thinks before it answers, unless the person says otherwise.
 pub const USUAL_EFFORT: &str = "low";
@@ -28,6 +35,8 @@ pub enum Kind {
     Claude,
     /// A GPT model, as a part of the person's ChatGPT plan.
     ChatGpt,
+    /// A GPT model, paid for by use with the person's OpenAI API key.
+    OpenAi,
     /// A model of the OpenAI Realtime API, paid for by use with an OpenAI API key. It hears and
     /// speaks by itself.
     Realtime,
@@ -39,6 +48,8 @@ impl Kind {
         let model = model.trim();
         if model.starts_with("claude") {
             Self::Claude
+        } else if model.starts_with(BY_KEY) {
+            Self::OpenAi
         } else if model.contains("realtime") {
             Self::Realtime
         } else {
@@ -46,10 +57,19 @@ impl Kind {
         }
     }
 
+    /// Whose API key pays for it, if one does.
+    pub fn key_provider(self) -> Option<Provider> {
+        match self {
+            Self::Claude => Some(Provider::Anthropic),
+            Self::ChatGpt => None,
+            Self::OpenAi | Self::Realtime => Some(Provider::OpenAi),
+        }
+    }
+
     /// The voice, unless the person asks for another one.
     pub fn voice(self) -> &'static str {
         match self {
-            Self::Claude | Self::ChatGpt => osd_engine::local::STANDARD_VOICE,
+            Self::Claude | Self::ChatGpt | Self::OpenAi => osd_engine::local::STANDARD_VOICE,
             Self::Realtime => "marin",
         }
     }
@@ -58,7 +78,7 @@ impl Kind {
     /// by themselves.
     pub fn locator_model(self) -> &'static str {
         match self {
-            Self::Claude | Self::ChatGpt => "",
+            Self::Claude | Self::ChatGpt | Self::OpenAi => "",
             Self::Realtime => "gpt-6-luna",
         }
     }
@@ -68,6 +88,7 @@ impl Kind {
         match self {
             Self::Claude => CLAUDE,
             Self::ChatGpt => BESIDE_PLAN,
+            Self::OpenAi => BESIDE_KEY,
             Self::Realtime => osd_board::lesson::DEFAULT_PLANNER_MODEL,
         }
     }
@@ -75,7 +96,7 @@ impl Kind {
     /// How much that one thinks.
     pub fn lesson_effort(self) -> &'static str {
         match self {
-            Self::Claude | Self::ChatGpt => "low",
+            Self::Claude | Self::ChatGpt | Self::OpenAi => "low",
             Self::Realtime => osd_board::lesson::DEFAULT_PLANNER_EFFORT,
         }
     }
@@ -118,6 +139,7 @@ mod tests {
             (" claude-sonnet-5-6", Kind::Claude),
             ("gpt-6-luna", Kind::ChatGpt),
             ("gpt-6.1-terra", Kind::ChatGpt),
+            ("openai/gpt-6.1-terra", Kind::OpenAi),
             ("gpt-realtime-2.1", Kind::Realtime),
         ] {
             assert_eq!(Kind::of(model), kind, "{model}");

@@ -379,7 +379,7 @@ impl Target {
             PlanShown::SignedIn { models, .. } => models,
             PlanShown::SignedOut | PlanShown::SigningIn => &[],
         };
-        let models: Vec<_> = shown.claude.iter().chain(of_plan).collect();
+        let models: Vec<_> = shown.claude.iter().chain(&shown.openai).chain(of_plan).collect();
         let names: Vec<String> = models.iter().map(|model| model.name.clone()).collect();
         // Written anew only when it changed: the person may have the menu open.
         if *self.ivars().models.borrow() != names {

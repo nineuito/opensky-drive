@@ -5,6 +5,7 @@
 //! discounts, taxes and later price changes are not known here.
 
 use crate::protocol::{TranscriptionUsage, Usage as ReplyUsage};
+use crate::provider::name_at_service;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -17,6 +18,9 @@ pub const TRANSCRIPTION_MODEL: &str = "gpt-4o-mini-transcribe";
 
 /// A longer prompt, in tokens, costs five times as much with Claude Haiku 5.5.
 const LONG_HAIKU_PROMPT: u64 = 100_000;
+
+/// How many times the price of reading it costs to have something kept in the cache for minutes.
+const KEEPING: f64 = 1.25;
 
 /// Tokens used by one request, as the service reported them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +40,8 @@ pub struct TextUsage {
     pub input: u64,
     /// Of `input`, the tokens read from the cache.
     pub cached_input: u64,
+    /// Of `input`, the tokens written to the cache.
+    pub kept_input: u64,
     /// Tokens written, reasoning included.
     pub output: u64,
 }
@@ -64,7 +70,7 @@ struct TextPrices {
 
 /// The prices of a reply to a prompt of `input` tokens.
 fn reply_prices(model: &str, input: u64) -> Option<ReplyPrices> {
-    if let Some(prices) = claude_prices(model, input) {
+    if let Some(prices) = reading_prices(model, input) {
         return Some(prices);
     }
     is_model(model, "gpt-realtime-2.1").then_some(ReplyPrices {
@@ -81,8 +87,8 @@ fn reply_prices(model: &str, input: u64) -> Option<ReplyPrices> {
     })
 }
 
-/// Claude counts pictures as text, and it neither hears nor speaks.
-fn claude_prices(model: &str, input: u64) -> Option<ReplyPrices> {
+/// Those of a model that neither hears nor speaks. It counts pictures as text.
+fn reading_prices(model: &str, input: u64) -> Option<ReplyPrices> {
     let (read, read_from_cache, written) = if is_model(model, "claude-haiku-5-5") {
         if input > LONG_HAIKU_PROMPT { (0.5, 0.05, 2.5) } else { (0.1, 0.01, 0.5) }
     } else if is_model(model, "claude-sonnet-5-6") {
@@ -90,12 +96,13 @@ fn claude_prices(model: &str, input: u64) -> Option<ReplyPrices> {
     } else if is_model(model, "claude-opus-5-6") {
         (4.0, 0.2, 20.0)
     } else {
-        return None;
+        let prices = text_prices(model)?;
+        (prices.input, prices.cached_input, prices.output)
     };
     Some(ReplyPrices {
         text_in: read,
         cached_text_in: read_from_cache,
-        kept_for_minutes_in: read * 1.25,
+        kept_for_minutes_in: read * KEEPING,
         kept_for_an_hour_in: read * 2.0,
         audio_in: 0.0,
         cached_audio_in: 0.0,
@@ -107,7 +114,16 @@ fn claude_prices(model: &str, input: u64) -> Option<ReplyPrices> {
 }
 
 fn text_prices(model: &str) -> Option<TextPrices> {
-    is_model(model, "gpt-6-luna").then_some(TextPrices { input: 0.1, cached_input: 0.01, output: 0.5 })
+    let (input, cached_input, output) = if is_model(model, "gpt-6-luna") {
+        (0.1, 0.01, 0.5)
+    } else if is_model(model, "gpt-6.1-terra") {
+        (1.0, 0.05, 5.0)
+    } else if is_model(model, "gpt-6.2-sol") {
+        (2.0, 0.1, 10.0)
+    } else {
+        return None;
+    };
+    Some(TextPrices { input, cached_input, output })
 }
 
 /// True when `model` is `family` or one of its dated snapshots, such as `family-2026-11-02`.
@@ -122,6 +138,7 @@ fn is_model(model: &str, family: &str) -> bool {
 /// What `usage` cost in US dollars when `model` answered, or `None` when the model's prices are
 /// not known. `model` is ignored for a transcription, which has its own model.
 pub fn price(model: &str, usage: &Usage) -> Option<f64> {
+    let model = name_at_service(model);
     let per_million = |tokens: u64, price: f64| tokens as f64 * price / 1_000_000.0;
     match *usage {
         Usage::Reply(reply) => {
@@ -148,11 +165,12 @@ pub fn price(model: &str, usage: &Usage) -> Option<f64> {
         Usage::Transcription(TranscriptionUsage { audio_in, text_in, text_out }) => {
             Some(per_million(audio_in, 3.0) + per_million(text_in, 1.25) + per_million(text_out, 5.0))
         }
-        Usage::Text(TextUsage { input, cached_input, output }) => {
+        Usage::Text(TextUsage { input, cached_input, kept_input, output }) => {
             let prices = text_prices(model)?;
             Some(
-                per_million(input.saturating_sub(cached_input), prices.input)
+                per_million(input.saturating_sub(cached_input + kept_input), prices.input)
                     + per_million(cached_input, prices.cached_input)
+                    + per_million(kept_input, prices.input * KEEPING)
                     + per_million(output, prices.output),
             )
         }
@@ -166,6 +184,7 @@ pub fn from_response(body: &Value) -> Option<TextUsage> {
     Some(TextUsage {
         input: count("/input_tokens"),
         cached_input: count("/input_tokens_details/cached_tokens"),
+        kept_input: count("/input_tokens_details/cache_write_tokens"),
         output: count("/output_tokens"),
     })
 }
@@ -265,6 +284,27 @@ mod tests {
     }
 
     #[test]
+    fn a_gpt_reply_is_priced_the_same_by_either_name() {
+        let details = UsageDetails {
+            text_in: 12_000,
+            cached_text_in: 4_000,
+            kept_for_minutes_in: 7_000,
+            text_out: 1_000,
+            ..UsageDetails::default()
+        };
+        let reply = Usage::Reply(ReplyUsage { input: 12_000, output: 1_000, details });
+        // 1k new, 4k read back and 7k kept, 1k out: at $1, $0.05, $1.25 and $5, or twice that.
+        let terra = (1.0 + 0.2 + 8.75 + 5.0) / 1_000.0;
+        for (model, expected) in
+            [("openai/gpt-6.1-terra", terra), ("gpt-6.1-terra", terra), ("openai/gpt-6.2-sol", terra * 2.0)]
+        {
+            let cost = price(model, &reply).expect("priced");
+            assert!((cost - expected).abs() < 1e-9, "{model}: {cost}");
+        }
+        assert_eq!(price("openai/gpt-6.3-astra", &reply), None);
+    }
+
+    #[test]
     fn a_reply_without_details_is_not_priced() {
         let usage = ReplyUsage { input: 100, output: 10, details: UsageDetails::default() };
         assert_eq!(price("gpt-realtime-2.1", &Usage::Reply(usage)), None);
@@ -291,9 +331,9 @@ mod tests {
 
     #[test]
     fn a_responses_answer_is_priced() {
-        let body = serde_json::json!({ "usage": { "input_tokens": 2_000_000, "input_tokens_details": { "cached_tokens": 1_000_000 }, "output_tokens": 1_000_000 } });
+        let body = serde_json::json!({ "usage": { "input_tokens": 3_000_000, "input_tokens_details": { "cached_tokens": 1_000_000, "cache_write_tokens": 1_000_000 }, "output_tokens": 1_000_000 } });
         let cost = price("gpt-6-luna", &Usage::Text(from_response(&body).expect("usage"))).expect("priced");
-        assert!((cost - (0.1 + 0.01 + 0.5)).abs() < 1e-9, "{cost}");
+        assert!((cost - (0.1 + 0.01 + 0.125 + 0.5)).abs() < 1e-9, "{cost}");
         assert_eq!(from_response(&serde_json::json!({})), None);
     }
 
@@ -309,14 +349,14 @@ mod tests {
     fn the_meter_adds_up_and_marks_unpriced_use() {
         let meter = Meter::default();
         assert_eq!(meter.summary(), "$0.000");
-        let text = Usage::Text(TextUsage { input: 1_000_000, cached_input: 0, output: 0 });
+        let text = Usage::Text(TextUsage { input: 1_000_000, ..TextUsage::default() });
         meter.add("gpt-6-luna", &text);
         meter.add("gpt-6-luna", &text);
         assert_eq!(meter.summary(), "$0.200");
         meter.add("some-other-model", &text);
         assert!(meter.is_partial());
         assert_eq!(meter.summary(), "$0.200+");
-        meter.add("gpt-6-luna", &Usage::Text(TextUsage { input: 0, cached_input: 0, output: 3_000_000 }));
+        meter.add("gpt-6-luna", &Usage::Text(TextUsage { output: 3_000_000, ..TextUsage::default() }));
         assert_eq!(meter.dollars(), 1.7);
         assert!(meter.summary().starts_with("$1.70"));
     }

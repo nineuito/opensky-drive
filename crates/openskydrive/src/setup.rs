@@ -29,7 +29,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 /// What the person chooses between when nothing can answer yet, or when they ask to choose.
-const BRAINS_TEXT: &str = "OpenSkyDrive hears you and speaks on this Mac by itself. Your words and pictures of your screen go to the model that answers:\n\n•  GPT, as a part of your ChatGPT plan. You sign in with your browser.\n•  Claude, with your own Anthropic API key. Each answer costs a little.\n\nYou can change this at any time in the menu bar, under Brain.";
+const BRAINS_TEXT: &str = "OpenSkyDrive hears you and speaks on this Mac by itself. Your words and pictures of your screen go to the model that answers:\n\n•  GPT, as a part of your ChatGPT plan. You sign in with your browser.\n•  Claude, with your own Anthropic API key. Each answer costs a little.\n•  GPT, with your own OpenAI API key. Each answer costs more than Claude's.\n\nYou can change this at any time in the menu bar, under Brain.";
 const WAITING_TEXT: &str = "On the page that has opened there, allow OpenSkyDrive to use your ChatGPT plan. Then this goes on by itself.";
 /// The button that lets the person choose again after a session could not go on.
 const CHOOSE_BRAIN: &str = "Choose Who Answers…";
@@ -358,7 +358,7 @@ fn ask_who_answers(
 ) -> Option<String> {
     loop {
         let text = format!("{BRAINS_TEXT}{note}");
-        let buttons = ["Continue with ChatGPT", "Use a Claude Key…", "Quit"];
+        let buttons = ["Continue with ChatGPT", "Use a Claude Key…", "Use an OpenAI Key…", "Quit"];
         note.clear();
         match choice(&alert(mtm, "Who should answer you?", &text, &buttons)) {
             0 => match sign_in(mtm, accounts.chatgpt()) {
@@ -366,16 +366,18 @@ fn ask_who_answers(
                 Err(SignInError::GivenUp) => {}
                 Err(error) => note = format!("\n\n{}", sentence(&error.to_string())),
             },
-            1 => {
-                let obstacle =
-                    if needs_new_key { Some(String::new()) } else { obstacle(accounts, brains::CLAUDE) };
+            chosen @ (1 | 2) => {
+                let (model, provider) = if chosen == 1 {
+                    (brains::CLAUDE, Provider::Anthropic)
+                } else {
+                    (brains::OF_KEY[0].0, Provider::OpenAi)
+                };
+                let obstacle = if needs_new_key { Some(String::new()) } else { obstacle(accounts, model) };
                 if let Some(reason) = obstacle {
-                    let Some(key) = ask_for_key(mtm, Provider::Anthropic, reason, "Back", choice) else {
-                        continue;
-                    };
-                    accounts.use_key(Provider::Anthropic, key);
+                    let Some(key) = ask_for_key(mtm, provider, reason, "Back", choice) else { continue };
+                    accounts.use_key(provider, key);
                 }
-                return Some(brains::CLAUDE.to_owned());
+                return Some(model.to_owned());
             }
             _ => return None,
         }
@@ -435,10 +437,8 @@ fn close_dialog() {
 /// What stands in the way of `model` answering, for the person; empty when it is only that
 /// nothing was set up yet. `None` when nothing does, as far as can be told without asking it.
 fn obstacle(accounts: &Accounts, model: &str) -> Option<String> {
-    let provider = match Kind::of(model) {
-        Kind::ChatGpt => return (!accounts.chatgpt().is_signed_in()).then(String::new),
-        Kind::Claude => Provider::Anthropic,
-        Kind::Realtime => Provider::OpenAi,
+    let Some(provider) = Kind::of(model).key_provider() else {
+        return (!accounts.chatgpt().is_signed_in()).then(String::new);
     };
     let Ok(key) = accounts.key(provider) else { return Some(String::new()) };
     let is_refused = |key: &ApiKey| key_check::check(provider, key) == KeyCheck::Refused;

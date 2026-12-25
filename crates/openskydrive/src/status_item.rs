@@ -124,6 +124,8 @@ pub enum PlanShown {
 pub struct BrainsShown {
     /// The models paid for with the Anthropic API key.
     pub claude: Vec<ModelShown>,
+    /// Those paid for with the OpenAI API key.
+    pub openai: Vec<ModelShown>,
     /// Those of the ChatGPT plan.
     pub plan: PlanShown,
     /// The name of the one that answers now.
@@ -642,7 +644,7 @@ fn write_brains(submenu: &NSMenu, shown: &BrainsShown, target: &MenuTarget) {
         unsafe { line.setRepresentedObject(Some(&NSString::from_str(&model.name))) };
     };
     let add_separator = || submenu.addItem(&NSMenuItem::separatorItem(mtm));
-    shown.claude.iter().for_each(add_model);
+    shown.claude.iter().chain(&shown.openai).for_each(add_model);
     add_separator();
     match &shown.plan {
         PlanShown::SignedOut => {

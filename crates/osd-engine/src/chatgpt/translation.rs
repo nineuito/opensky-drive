@@ -205,9 +205,11 @@ impl Translator {
         };
         let count = |path: &str| response["usage"].pointer(path).and_then(Value::as_u64).unwrap_or_default();
         let from_cache = count("/input_tokens_details/cached_tokens");
+        let into_cache = count("/input_tokens_details/cache_write_tokens");
         let usage = json!({
-            "input_tokens": count("/input_tokens").saturating_sub(from_cache),
+            "input_tokens": count("/input_tokens").saturating_sub(from_cache + into_cache),
             "cache_read_input_tokens": from_cache,
+            "cache_creation_input_tokens": into_cache,
             "output_tokens": count("/output_tokens"),
         });
         [
@@ -234,11 +236,20 @@ pub fn failure(error: &Value) -> Failure {
     match code {
         // The connection has reached its age, and what it remembered goes with it.
         "previous_response_not_found" | "websocket_connection_limit_reached" => Failure::ThreadLost,
+        "invalid_api_key" => Failure::InvalidKey,
+        "credit_balance_exhausted"
+        | "billing_not_active"
+        | "organization_spend_limit_exceeded"
+        | "project_spend_limit_exceeded"
+        | "api_key_spend_limit_exceeded"
+        | "organization_usage_limit_exceeded" => Failure::OutOfCredit,
+        "model_not_found" => Failure::Other(reason),
         "subscription_sharing_usage_limit_exceeded" => Failure::PlanUsedUp,
         "subscription_sharing_user_not_eligible"
         | "subscription_sharing_route_not_supported"
         | "chatpass_v2_scope_not_authorized"
         | "chatpass_v2_invalid_authorization_context" => Failure::PlanRefused(reason),
+        _ if error["type"] == "insufficient_quota" => Failure::OutOfCredit,
         _ if error["type"] == "invalid_request_error" => Failure::Other(reason),
         _ => Failure::Passing(reason),
     }
@@ -339,7 +350,8 @@ mod tests {
 
     fn completed() -> Value {
         json!({ "type": "response.completed", "response": { "id": "resp_1", "usage": {
-            "input_tokens": 100, "input_tokens_details": { "cached_tokens": 60 }, "output_tokens": 7 } } })
+            "input_tokens": 100, "input_tokens_details": { "cached_tokens": 60, "cache_write_tokens": 30 },
+            "output_tokens": 7 } } })
     }
 
     #[test]
@@ -379,8 +391,9 @@ mod tests {
         assert_eq!(reply["content"][1]["input"], json!({ "commands": "click 1 2" }));
         assert_eq!(reply["content"][2]["id"], "call_2");
         assert_eq!(reply["content"].as_array().map(Vec::len), Some(3));
-        assert_eq!(reply["usage"]["input_tokens"], 40);
+        assert_eq!(reply["usage"]["input_tokens"], 10);
         assert_eq!(reply["usage"]["cache_read_input_tokens"], 60);
+        assert_eq!(reply["usage"]["cache_creation_input_tokens"], 30);
         assert_eq!(reply["usage"]["output_tokens"], 7);
     }
 
@@ -399,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn the_codes_of_the_plan_are_told_apart() {
+    fn the_codes_of_a_failure_are_told_apart() {
         let failed = |code: &str, kind: &str| {
             let error = json!({ "type": kind, "code": code, "message": "why" });
             let told = reply(&[json!({ "type": "response.failed", "response": { "error": error } })]);
@@ -412,6 +425,13 @@ mod tests {
         let refused = Some(Failure::PlanRefused("why".to_owned()));
         assert_eq!(failed("subscription_sharing_user_not_eligible", ""), refused);
         assert_eq!(failed("invalid_value", "invalid_request_error"), Some(Failure::Other("why".to_owned())));
+        assert_eq!(failed("model_not_found", ""), Some(Failure::Other("why".to_owned())));
         assert_eq!(failed("server_error", "server_error"), Some(Failure::Passing("why".to_owned())));
+        assert_eq!(failed("rate_limit_exceeded", ""), Some(Failure::Passing("why".to_owned())));
+        assert_eq!(failed("invalid_api_key", "invalid_request_error"), Some(Failure::InvalidKey));
+        assert_eq!(failed("project_spend_limit_exceeded", ""), Some(Failure::OutOfCredit));
+        assert_eq!(failed("something_new", "insufficient_quota"), Some(Failure::OutOfCredit));
+        let used_up = failed("subscription_sharing_usage_limit_exceeded", "insufficient_quota");
+        assert_eq!(used_up, Some(Failure::PlanUsedUp));
     }
 }
